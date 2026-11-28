@@ -246,7 +246,7 @@ class LTXESigmaCheck:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"sigmas": ("SIGMAS",),
+        return {"required": {"sigmas": ("SIGMAS", {"tooltip": "Sigma schedule to check for NaN/infinite, rising, flat, or saturated steps before passing through unchanged."}),
                              "stop_on_problem": ("BOOLEAN", {"default": True, "tooltip":
                                                  "On: stop the run when the schedule is unusable. Off: report only."})}}
 
