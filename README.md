@@ -1,5 +1,7 @@
 # ComfyUI-LTX-Enhanced
 
+> **Recent changes (2026-11-29).** Every node now has input + output tooltips.
+
 High-resolution LTX video generation for ComfyUI, aimed at DCP 2K (1920×1088) and DCP 4K (4096×2176) frames on real hardware. The pack will provide:
 
 - a hardware-aware resolution and memory planner;
