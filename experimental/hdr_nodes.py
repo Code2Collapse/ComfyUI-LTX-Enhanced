@@ -30,6 +30,13 @@ class LTXEHDRSourceAudit:
     FUNCTION = "run"
     RETURN_TYPES = ("STRING", "STRING", "STRING", "BOOLEAN", "INT")
     RETURN_NAMES = ("report", "report_json", "bit_depth", "already_hdr", "frames")
+    OUTPUT_TOOLTIPS = (
+        "Human-readable audit summary of bit depth, clipping, crushed shadows, duplicates, and warnings; connect to a text preview node.",
+        "Full audit report as JSON; connect to LTXE HDR Delivery source_report_json.",
+        "Estimated source bit depth ('8', '10', 'float', or 'unknown'); connect to LTXE HDR 8-bit Cleanup bit_depth.",
+        "True when values exceed 0-1 (material is already HDR); use to gate SDR-to-HDR vs Native HDR branching.",
+        "Total frame count of the input clip; connect to LTXE HDR Chunk Planner frames if not passing images.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -73,6 +80,11 @@ class LTXEHDRInputColor:
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "IMAGE", "STRING")
     RETURN_NAMES = ("acescct", "source", "transform")
+    OUTPUT_TOOLTIPS = (
+        "Source frames converted to ACEScct working space; connect to resize/guide prep and LTXE HDR Take Segment.",
+        "Original untouched input frames passed through; connect to display-space masks or shadow recovery.",
+        "JSON note recording the input space and ACEScct conversion method; connect to a text preview or logger.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -112,6 +124,13 @@ class LTXEHDRChunkPlanner:
     FUNCTION = "run"
     RETURN_TYPES = (PLAN_TYPE, "INT", "FLOAT", "FLOAT", "STRING")
     RETURN_NAMES = ("plan", "segments", "conditioning_fps", "output_fps", "summary")
+    OUTPUT_TOOLTIPS = (
+        "Temporal segment plan dictionary; connect to LTXE HDR Take Segment, Seam Exposure Match, and Delivery.",
+        "Total number of planned temporal windows; connect to a loop controller or display node.",
+        "Frame rate capped at 30 fps for LTX-2.5 conditioning; connect to conditioning and sampler frame-rate inputs.",
+        "Original source frame rate preserved for output; connect to video preview or muxer frame-rate inputs.",
+        "Plain-text breakdown of windows, frame ranges, padding, and memory estimates; connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -151,6 +170,14 @@ class LTXEHDRTakeSegment:
     # audio for the HLG / preview clip of this window (core Trim Audio Duration)
     RETURN_TYPES = ("IMAGE", "INT", "INT", "INT", "FLOAT", "FLOAT")
     RETURN_NAMES = ("window", "keep_offset", "keep_count", "frames", "keep_start_seconds", "keep_seconds")
+    OUTPUT_TOOLTIPS = (
+        "Sliced 8k+1 frame window for this segment index; connect to VAE Encode, Shadow Recovery, or Composite.",
+        "Zero-based start index of delivered frames within this window; connect to downstream trimming or diagnostics.",
+        "Number of frames this window delivers; connect to downstream frame-count or trimming inputs.",
+        "Total 8k+1 frame count of the sliced window including tail padding; connect to latent length inputs.",
+        "Timestamp in seconds where delivered frames begin in the source clip; connect to Trim Audio Duration start.",
+        "Duration in seconds of the delivered frames; connect to Trim Audio Duration length.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -185,6 +212,12 @@ class LTXEHDRDelivery:
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "INT", "INT", "STRING")
     RETURN_NAMES = ("delivered", "first_frame", "last_frame", "summary")
+    OUTPUT_TOOLTIPS = (
+        "Kept frames converted to the chosen output color space without clamping; connect to HLG/preview conversion or image preview.",
+        "Source frame number of the first delivered EXR file; connect to metadata or display nodes.",
+        "Source frame number of the last delivered EXR file; connect to metadata or display nodes.",
+        "Plain-text summary of written EXR frames, folder path, and sidecar name; connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -257,6 +290,12 @@ class LTXEHDRHighlightAnalyzer:
     FUNCTION = "run"
     RETURN_TYPES = ("MASK", "MASK", "IMAGE", "STRING")
     RETURN_NAMES = ("clip_mask", "highlight_map", "preview", "report")
+    OUTPUT_TOOLTIPS = (
+        "Binary/feathered mask of hard-clipped SDR highlight pixels; connect to LTXE HDR Synth Mask clip_mask.",
+        "Soft near-white ramp combined with raw clipped areas; connect to LTXE HDR Synth Mask highlight_map.",
+        "Source frames tinted red where clipped pixels were detected; connect to Preview Image.",
+        "JSON statistics of clipped fractions and frame-to-frame mask changes; connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -301,6 +340,11 @@ class LTXEHDRSynthMask:
     FUNCTION = "run"
     RETURN_TYPES = ("MASK", "IMAGE", "STRING")
     RETURN_NAMES = ("synth_mask", "preview", "mask_qc")
+    OUTPUT_TOOLTIPS = (
+        "Combined, grown, feathered, and temporally smoothed synthesis mask; connect to LTXE HDR Source-Preservation Composite synth_mask.",
+        "Red-tinted overlay on preview_images (or grayscale RGB mask); connect to Preview Image.",
+        "JSON report of per-frame mask coverage and flicker metrics; connect to a text preview node.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -346,6 +390,13 @@ class LTXEHDRPreservationComposite:
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "MASK", "IMAGE", "IMAGE", "STRING")
     RETURN_NAMES = ("final", "final_mask", "source_contribution", "generated_contribution", "report")
+    OUTPUT_TOOLTIPS = (
+        "Composited window keeping exact source outside the mask and generated HDR inside, in generated_transfer space; connect to Seam Exposure Match or Delivery.",
+        "Combined effective mask after mixing shadow and custom masks; connect to mask preview or diagnostics.",
+        "Linear ACEScg image showing the weighted source contribution; connect to Preview Image for inspection.",
+        "Linear ACEScg image showing the weighted generated HDR contribution; connect to Preview Image for inspection.",
+        "JSON report of per-channel gains, mask coverage, and source preservation accuracy; connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -388,6 +439,11 @@ class LTXEHDR8bitCleanup:
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "IMAGE", "STRING")
     RETURN_NAMES = ("prepared", "original", "report")
+    OUTPUT_TOOLTIPS = (
+        "De-banded frames within half a code of the source (unchanged if not 8-bit); connect to LTXE HDR Input Color for the guide path.",
+        "Untouched input frames passed through; connect to LTXE HDR Highlight Analyzer and Shadow Recovery.",
+        "JSON report of whether cleanup ran, max code shift, and re-quantization check; connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -435,6 +491,11 @@ class LTXEHDRShadowRecovery:
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "MASK", "STRING")
     RETURN_NAMES = ("recovered", "shadow_mask", "report")
+    OUTPUT_TOOLTIPS = (
+        "Source window with crushed-black areas lifted from local-gain-matched generated shadows; connect to LTXE HDR Source-Preservation Composite source.",
+        "Feathered mask of crushed-black shadow regions; connect to Source-Preservation Composite shadow_mask or Preview Mask.",
+        "JSON report of ring pixel counts, global gain, mask coverage, and shadow lift; connect to a text preview node.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -474,6 +535,10 @@ class LTXEHDRSeamExposureMatch:
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "STRING")
     RETURN_NAMES = ("matched", "report")
+    OUTPUT_TOOLTIPS = (
+        "Window with overlap exposure matched to the previous window and faded over seam_width frames; connect to LTXE HDR Delivery.",
+        "JSON report of overlap mismatch in stops before and after correction; connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -552,6 +617,13 @@ class LTXEHDRQC:
     FUNCTION = "run"
     RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING", "IMAGE")
     RETURN_NAMES = ("report", "recommendation", "failed_frames", "warning_intervals", "contact_sheet")
+    OUTPUT_TOOLTIPS = (
+        "Full JSON QC report covering frame numbering, integrity, EXR headers, exposure jumps, and flicker; connect to a text preview or logger.",
+        "Overall QC verdict ('accept', 'review', or 'hold'); connect to a text preview or workflow gate.",
+        "Comma-separated list of missing or unreadable/NaN frame numbers; connect to a text preview node.",
+        "JSON list of consecutive frame pairs exceeding jump_stops; connect to a text preview or diagnostics node.",
+        "Tonemapped sRGB contact sheet of sampled EXR frames for visual inspection; connect to Preview Image.",
+    )
     OUTPUT_NODE = True
 
     @classmethod

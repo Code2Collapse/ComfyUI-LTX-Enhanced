@@ -86,6 +86,13 @@ class LTXEResolutionPlan:
     FUNCTION = "run"
     RETURN_TYPES = (PLAN_TYPE, "INT", "INT", "INT", "STRING")
     RETURN_NAMES = ("plan", "width", "height", "length", "summary")
+    OUTPUT_TOOLTIPS = (
+        "Canvas, padding, and tile-grid plan dictionary; connect to LTXE Crop Back.",
+        "Aligned canvas width in pixels; connect to your empty latent or sampler width input.",
+        "Aligned canvas height in pixels; connect to your empty latent or sampler height input.",
+        "Aligned 8k+1 frame count; connect to your empty video latent length input.",
+        "Plain-text summary of padding, tile grid, token counts, and warnings; connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -116,6 +123,15 @@ class LTXEPadFrames:
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "MASK", PLAN_TYPE, "INT", "INT", "INT", "STRING")
     RETURN_NAMES = ("images", "mask", "plan", "width", "height", "length", "summary")
+    OUTPUT_TOOLTIPS = (
+        "Source frames padded to the aligned LTX canvas; connect to VAE Encode or a video guide input.",
+        "Padded mask matching the aligned canvas (or zeros if no mask was given); connect to conditioning or mask inputs.",
+        "Canvas, padding, and tile-grid plan dictionary; connect to LTXE Crop Back.",
+        "Aligned canvas width in pixels; connect to your latent or sampler width input.",
+        "Aligned canvas height in pixels; connect to your latent or sampler height input.",
+        "Aligned 8k+1 frame count; connect to your latent length input.",
+        "Plain-text summary of padding, tile grid, token counts, and warnings; connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
@@ -151,6 +167,9 @@ class LTXECropBack:
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ("images",)
+    OUTPUT_TOOLTIPS = (
+        "Decoded frames cropped back to the source or delivered size and length; connect to Video Combine or Save Image.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -175,6 +194,9 @@ class LTXETiledModel:
     FUNCTION = "run"
     RETURN_TYPES = ("MODEL",)
     RETURN_NAMES = ("model",)
+    OUTPUT_TOOLTIPS = (
+        "Model wrapped with spatial tile-by-tile sampling and overlap blending; connect to your sampler.",
+    )
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -242,6 +264,10 @@ class LTXESigmaCheck:
     FUNCTION = "run"
     RETURN_TYPES = ("SIGMAS", "STRING")
     RETURN_NAMES = ("sigmas", "report")
+    OUTPUT_TOOLTIPS = (
+        "Unchanged sigma schedule verified against NaN, rising, flat, or saturated steps; connect to your custom sampler.",
+        "Plain-text schedule check summary (steps, NaNs, rising, saturated, flat); connect to a text preview node.",
+    )
     OUTPUT_NODE = True
 
     @classmethod
