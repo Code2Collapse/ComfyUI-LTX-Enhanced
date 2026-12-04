@@ -260,4 +260,31 @@ def get(key: str, path: str | None = None) -> Format:
     hits = [f for f in REGISTRY.values() if f.name == key] or [f for f in reg.values() if f.name == key]
     if len(hits) == 1:
         return hits[0]
+    if not hits:
+        renamed = _resaved_user_format(key, reg)
+        if renamed is not None:
+            return renamed
     raise KeyError(f"unknown format {key!r}" + (" (ambiguous name; use the full label)" if hits else ""))
+
+
+_LABEL_RE = re.compile(r"^(?P<name>.+) \d+x\d+(?: PAR \S+)?$")
+
+
+def _resaved_user_format(key: str, reg: dict[str, Format]) -> Format | None:
+    """A saved workflow keeps the label a user format had when it was picked ("My_A 1920x1080"). Saving the same name
+    at a new size changes the label; that old label still means the user's format of that name, at its current size
+    (user formats are merged by name). Built-in labels never change, so only user formats resolve this way."""
+    m = _LABEL_RE.match(str(key))
+    if not m:
+        return None
+    hits = [f for f in reg.values() if f.group == USER_GROUP and f.name == m.group("name")]
+    return hits[0] if len(hits) == 1 else None
+
+
+def is_known(key: str, path: str | None = None) -> bool:
+    """True when ``key`` is a listed label, a unique bare name, or the old label of a re-saved user format."""
+    try:
+        get(key, path)
+        return True
+    except KeyError:
+        return False

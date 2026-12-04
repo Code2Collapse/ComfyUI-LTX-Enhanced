@@ -88,6 +88,18 @@ function currentSize(node) {
   return m ? { width: +m[1], height: +m[2], par } : null;
 }
 
+/** Names of the built-in formats in the node's format list (the user's own rows are left out by name). */
+function builtinNames(node, userRows) {
+  const mine = new Set(userRows.map((r) => String(r?.name ?? "")));
+  const opts = byName(node, "format")?.options?.values;
+  const out = new Set();
+  for (const label of Array.isArray(opts) ? opts : []) {
+    const m = String(label).match(/^(.+) \d+x\d+(?: PAR \S+)?$/);
+    if (m && !mine.has(m[1])) out.add(m[1]);
+  }
+  return out;
+}
+
 async function saveCurrent(node) {
   const size = currentSize(node);
   if (!size) {
@@ -101,8 +113,17 @@ async function saveCurrent(node) {
     toast("error", "Not saved: use letters, digits, space and _ . : ( ) + - (up to 64 characters).");
     return;
   }
-  await writeFormats(merge(await readFormats(), [row]));
-  toast("success", `Saved '${row.name}' ${row.width}x${row.height}${row.par !== 1 ? ` PAR ${row.par}` : ""}.`);
+  const rows = await readFormats();
+  if (builtinNames(node, rows).has(row.name)) {
+    // the server skips a user row whose label equals a built-in one (only a log line), so never report "Saved"
+    toast("error", `Not saved: '${row.name}' is a built-in format name. Pick another name.`);
+    return;
+  }
+  const old = rows.find((r) => r.name === row.name);
+  await writeFormats(merge(rows, [row]));
+  toast("success", `Saved '${row.name}' ${row.width}x${row.height}${row.par !== 1 ? ` PAR ${row.par}` : ""}.`
+    + (old && (old.width !== row.width || old.height !== row.height || Number(old.par ?? 1) !== row.par)
+      ? " Workflows that used its old size keep working and now get the new size." : ""));
 }
 
 function importFile() {

@@ -201,6 +201,7 @@ class TiledCall:
 
     def __init__(self, settings: TileSettings, free_memory: Callable[[], None] | None = None):
         self.settings = settings
+        self.base_settings = settings   # what the node was set to; an out-of-memory shrink lasts one run only
         self._plans: dict[tuple[int, int], TilePlan] = {}
         self.calls = 0            # model evaluations made (tiles), for tests and the log line
         self.oom_retries = 0      # out-of-memory recoveries (each one halves the larger tile side)
@@ -215,6 +216,13 @@ class TiledCall:
             p = plan_tiles(h, w, s.tile_h, s.tile_w, s.min_overlap)
             self._plans[(h, w)] = p
         return p
+
+    def start_run(self) -> None:
+        """Called at the start of every sampling run (core OUTER_SAMPLE wrapper): a tile size shrunk after an
+        out-of-memory error in an earlier run is dropped, so a cached MODEL samples with the node's tile size again."""
+        if self.settings != self.base_settings:
+            self.settings = self.base_settings
+            self._plans.clear()
 
     def _shrink(self, h: int, w: int) -> bool:
         """Halve the larger tile side (within the canvas and the minimum). False when nothing can shrink."""

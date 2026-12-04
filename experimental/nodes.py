@@ -69,6 +69,15 @@ def _delivery(fmt: str, target: str, custom_w: int, custom_h: int, src_w: int, s
     return {"deliver_w": dw, "deliver_h": dh, **kw}
 
 
+def _validate_format(fmt) -> bool | str:
+    """Core's 'value not in list' check, plus one case it cannot know: a saved workflow that picked a user format
+    before it was re-saved at a new size keeps the old label ("My_A 1920x1080"); it still means the user's format of
+    that name (now at its new size), so the workflow loads and runs instead of failing validation."""
+    if fmt is None or fmt == USE_TARGET or (isinstance(fmt, str) and formats.is_known(fmt)):
+        return True
+    return f"Unknown format {fmt!r}. Pick one from the list, or 'use target' with a custom size and pixel_aspect."
+
+
 def _format_inputs() -> dict:
     """Optional, appended inputs (L7.116): old saves and API prompts without them keep the old behaviour."""
     return {
@@ -173,6 +182,10 @@ class LTXEResolutionPlan:
                                  "geometry (32 px per cell, 8 frames per latent frame)."}),
                              **_format_inputs()}}
 
+    @classmethod
+    def VALIDATE_INPUTS(cls, format=USE_TARGET):
+        return _validate_format(format)
+
     def run(self, width, height, frames, target, custom_width, custom_height, fit, pad_mode, pad_value, placement,
             tile_width, tile_height, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0,
             handle_frames=0, model_family=DEFAULT_FAMILY):
@@ -212,6 +225,10 @@ class LTXEPadFrames:
                              "vae": ("VAE", {"tooltip": "Optional: read the scale factors from this VAE instead of assuming the LTX "
                                  "geometry (32 px per cell, 8 frames per latent frame)."}),
                              **_format_inputs()}}
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, format=USE_TARGET):
+        return _validate_format(format)
 
     def run(self, images, target, custom_width, custom_height, fit, pad_mode, pad_value, placement, tile_width,
             tile_height, mask=None, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0,
@@ -294,8 +311,9 @@ class LTXETiledModel:
                 "optional": {
             "on_out_of_memory": (list(OOM_ACTIONS), {"default": OOM_ACTIONS[0], "tooltip":
                                  "shrink tiles: when a tile runs out of GPU memory, free memory, halve the larger "
-                                 "tile side and retry (down to 128 px); the smaller size is kept for the rest of the "
-                                 "run. stop: fail at once. A tile as large as the frame means 'tile only if needed'."})}}
+                                 "tile side and retry (down to 128 px); the smaller size is kept for the rest of this "
+                                 "sampling run, the next run starts at the set size again. stop: fail at once. A "
+                                 "tile as large as the frame means 'tile only if needed'."})}}
 
     def run(self, model, tile_width, tile_height, min_overlap, weight, enabled, on_out_of_memory="shrink tiles"):
         if not enabled or disabled():
@@ -333,6 +351,14 @@ class LTXETiledModel:
         wrapper.ltxe_call = call      # the tiler's state (plan, call count), for tests and diagnostics
         m = model.clone()
         m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, WRAPPER_KEY, wrapper)
+        outer = getattr(comfy.patcher_extension.WrappersMP, "OUTER_SAMPLE", None)
+        if outer:
+            def start_run(executor, *args, **kwargs):
+                call.start_run()      # an out-of-memory tile shrink lasts one sampling run, not the cached MODEL
+                return executor(*args, **kwargs)
+
+            start_run.ltxe_call = call
+            m.add_wrapper_with_key(outer, WRAPPER_KEY, start_run)
         return (m,)
 
 

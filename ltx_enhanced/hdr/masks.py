@@ -153,6 +153,10 @@ def synth_mask(clip, highlight_map, s: SynthSettings, user=None, user_mode: str 
     if clip is None and highlight_map is None and user is None:
         raise ValueError("Synth Mask needs a clip mask, a highlight map or a user mask.")
     ref = clip if clip is not None else (highlight_map if highlight_map is not None else user)
+    if clip is not None and highlight_map is not None and clip.shape[-2:] != highlight_map.shape[-2:]:
+        raise ValueError(f"The clip mask is {tuple(clip.shape[-2:])} but the highlight map is "
+                         f"{tuple(highlight_map.shape[-2:])} (height, width); take both from the same LTXE HDR "
+                         "Highlight Analyzer run.")
     m = torch.zeros_like(ref.float())
     if s.use_clip and clip is not None:
         m = torch.maximum(m, clip.float())
@@ -228,9 +232,13 @@ def composite(source, generated, synth, s: CompositeSettings, shadow=None, custo
     if m.shape[-2:] != source.shape[1:3]:
         raise ValueError(f"The synth mask is {tuple(m.shape[-2:])} but the frames are {tuple(source.shape[1:3])}; "
                          "build it from the resized source window.")
-    for extra in (shadow, custom):
+    for extra, what in ((shadow, "shadow mask"), (custom, "custom mask")):
         if extra is not None:
-            m = torch.maximum(m, match_frames(extra.float(), B, "extra mask"))
+            if extra.shape[-2:] != source.shape[1:3]:
+                raise ValueError(f"The {what} is {tuple(extra.shape[-2:])} but the frames are "
+                                 f"{tuple(source.shape[1:3])} (height, width); make it from the same resized window "
+                                 "or resize it first.")
+            m = torch.maximum(m, match_frames(extra.float(), B, what))
     m = (m * float(s.synth_mix)).clamp(0.0, 1.0)
     src = to_linear(source, s.source_transfer)
     gen = to_linear(generated, s.generated_transfer)

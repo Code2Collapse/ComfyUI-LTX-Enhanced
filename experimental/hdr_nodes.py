@@ -21,6 +21,14 @@ LABEL = ("Experimental: implemented and tested on CPU; the HDR model run itself 
          "has not been benchmarked by this pack.")
 
 
+def qc_summary_text(rep: dict) -> str:
+    """QC one-liner: 'ACCEPT: all checks passed' or 'REVIEW: flicker warning; ...' (the failing / warning checks)."""
+    head = f"{str(rep.get('recommendation', '')).upper()}: "
+    bad = "; ".join(f"{k} {v['status']}" for k, v in rep.get("checks", {}).items()
+                    if v.get("status") in ("fail", "warning"))
+    return head + (bad or "all checks passed")
+
+
 class LTXEHDRSourceAudit:
     DESCRIPTION = ("Checks an SDR clip before any model is loaded: size, frame rate, bit depth (estimated from the "
                    "values), clipped highlights, near-white areas, crushed shadows, duplicate frames, likely cuts, "
@@ -63,6 +71,11 @@ class LTXEHDRSourceAudit:
             md = json.loads(metadata_json) if str(metadata_json or "").strip() else {}
         except json.JSONDecodeError as exc:
             raise ValueError(f"metadata_json is not valid JSON ({exc.msg}); leave it empty or fix it.") from exc
+        if md is None:            # "null" meant nothing before; it still does
+            md = {}
+        if not isinstance(md, dict):
+            raise ValueError(f"metadata_json must be a JSON object such as {{\"transfer\": \"bt709\"}}; got a "
+                             f"{type(md).__name__}. Leave it empty or wrap the values in {{...}}.")
         s = source_audit.AuditSettings(scan_every=scan_every, clip_level=clip_level, crush_level=crush_level)
         r = source_audit.audit(images, fps=fps, metadata=md, settings=s)
         text = source_audit.report_text(r)
@@ -206,8 +219,9 @@ class LTXEHDRTakeSegment:
 class LTXEHDRDelivery:
     DESCRIPTION = ("Writes one decoded window as scene-linear EXR frames named after the source frames "
                    "(<shot>_hdr_1001.exr ...): only the frames the plan delivers (seam context and padding dropped), "
-                   "converted from the ACEScct decode to ACEScg without clamping, half float + ZIP by default, plus a "
-                   "JSON sidecar in metadata/. Files go into ComfyUI's output folder. " + LABEL)
+                   "converted from the ACEScct decode to ACEScg without clamping (only values the file format cannot "
+                   "hold, which would be inf, are set to its maximum and counted in the sidecar), half float + ZIP by "
+                   "default, plus a JSON sidecar in metadata/. Files go into ComfyUI's output folder. " + LABEL)
     CATEGORY = CATEGORY
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "INT", "INT", "STRING")
@@ -263,21 +277,28 @@ class LTXEHDRDelivery:
         except json.JSONDecodeError:
             src = {"note": "source_report_json was not valid JSON"}
         paths = []
+        clamped = 0
         arr = out.detach().cpu().float().numpy()
         for i in range(d.keep_count):
             path = exr_writer.frame_path(folder, shot, "hdr", d.first_number + i, digits)
-            exr_writer.write_exr(path, arr[i], precision=precision, compression=compression,
+            clamped += exr_writer.write_exr(path, arr[i], precision=precision, compression=compression,
                                  output_space=output_space, fps=fps,
                                  attrs={"shot": shot, "segment": d.index, "frame": d.first_number + i,
                                         "model_family": p.model_family})
             paths.append(path)
-        side = exr_writer.write_sidecar(folder, shot, d, exr_writer.sidecar(
+        meta = exr_writer.sidecar(
             plan=p, delivery=d, shot=shot, layer="hdr", output_space=output_space, precision=precision,
-            compression=compression, input_transfer=input_transfer, paths=paths, frames=out, source=src))
+            compression=compression, input_transfer=input_transfer, paths=paths, frames=out, source=src)
+        meta["overflow_clamped_values"] = clamped
+        if clamped:
+            meta["clamp"] = f"{clamped} values beyond the {precision} maximum set to that maximum (were inf)"
+        side = exr_writer.write_sidecar(folder, shot, d, meta)
         summary = (f"window {d.index + 1} of {len(p.segments)}: wrote {d.keep_count} {output_space} {precision} "
                    f"{compression} EXR frames {d.first_number}-{d.last_number} to "
                    f"{os.path.relpath(os.path.dirname(paths[0]), folder_paths.get_output_directory())} "
-                   f"(sidecar {os.path.basename(side)}).")
+                   f"(sidecar {os.path.basename(side)})."
+                   + (f" {clamped} values were beyond the {precision} float maximum and were clamped to it "
+                      "(they would have been inf)." if clamped else ""))
         return {"ui": {"text": [summary]}, "result": (out.contiguous(), d.first_number, d.last_number, summary)}
 
 
@@ -416,7 +437,10 @@ class LTXEHDRPreservationComposite:
             "color_match": (masks.COLOR_MATCH, {"default": d.color_match, "tooltip": (
                 "per_channel_gain = scale the generated image to the source exposure, measured outside the mask.")}),
         }, "optional": {
-            "shadow_mask": ("MASK", {"tooltip": "Optional: also take the generated image here (shadow recovery)."}),
+            "shadow_mask": ("MASK", {"tooltip": (
+                "Optional: also take the generated image (global gain only) here. Leave it empty when the source "
+                "comes from LTXE HDR Shadow Recovery: its recovered shadows are already in the source, and this "
+                "mask would replace them with the generated frame.")}),
             "custom_mask": ("MASK", {"tooltip": "Optional: also take the generated image here."}),
         }}
 
@@ -493,7 +517,9 @@ class LTXEHDRShadowRecovery:
     RETURN_NAMES = ("recovered", "shadow_mask", "report")
     OUTPUT_TOOLTIPS = (
         "Source window with crushed-black areas lifted from local-gain-matched generated shadows; connect to LTXE HDR Source-Preservation Composite source.",
-        "Feathered mask of crushed-black shadow regions; connect to Source-Preservation Composite shadow_mask or Preview Mask.",
+        ("Feathered mask of crushed-black shadow regions, for checking (Preview Mask). Do not also connect it to the "
+         "Composite's shadow_mask: the recovered shadows already arrive through its source input, and that mask would "
+         "replace them with the generated frame."),
         "JSON report of ring pixel counts, global gain, mask coverage, and shadow lift; connect to a text preview node.",
     )
 
@@ -672,9 +698,7 @@ class LTXEHDRQC:
         rep, thumbs = qc.run_qc(folder, shot, st)
         sheet = torch.from_numpy(qc.contact_sheet(thumbs or [], preview_exposure))
         fails = ", ".join(f"{a}-{b}" if a != b else str(a) for a, b in qc._ranges(rep.get("failed_frames", [])))
-        text = (f"{rep['recommendation'].upper()}: "
-                + "; ".join(f"{k} {v['status']}" for k, v in rep["checks"].items() if v["status"] in ("fail", "warning"))
-                or f"{rep['recommendation'].upper()}: all checks passed")
+        text = qc_summary_text(rep)
         return {"ui": {"text": [text]},
                 "result": (json.dumps(rep, indent=1, default=str), rep["recommendation"], fails,
                            json.dumps(rep.get("warning_intervals", [])), sheet)}

@@ -293,7 +293,7 @@ def crop_back(images: torch.Tensor, plan: PadPlan, region: str = "content", rast
         raise ValueError(f"expected an IMAGE batch [frames, height, width, channels], got shape {tuple(images.shape)}")
     f, h, w = images.shape[:3]
     rh, rw = h / plan.sample_h, w / plan.sample_w
-    if abs(rh - rw) > 1e-6:
+    if not _uniform_scale(plan.sample_h, plan.sample_w, h, w):
         raise ValueError(f"The decoded frames are {w}x{h}, which is not a uniform scale of the planned canvas "
                          f"{plan.sample_w}x{plan.sample_h}. Crop back needs the frames the plan was made for.")
     head = plan.head_frames
@@ -312,6 +312,15 @@ def crop_back(images: torch.Tensor, plan: PadPlan, region: str = "content", rast
         tw = plan.content.w * plan.src_w / plan.scaled_w * rw
         th = plan.content.h * plan.src_h / plan.scaled_h * rh
     return _resize(out, max(1, math.floor(tw + 0.5)), max(1, math.floor(th + 0.5)), channels_last=True)
+
+
+def _uniform_scale(sample_h: int, sample_w: int, h: int, w: int) -> bool:
+    """True when ``w`` x ``h`` is the canvas scaled by one factor with each side rounded to whole pixels on its own
+    (core ImageScaleBy 1.1x: 1920x1088 -> 2112x1197). A rounded side is within 1 px of ``side * r``, so the two
+    per-axis ratios differ by less than 1/sample_h + 1/sample_w; anything further apart is a different canvas.
+    Exact (integer or evenly dividing) scales have equal ratios and pass as before."""
+    rh, rw = h / sample_h, w / sample_w
+    return abs(rh - rw) <= 1.0 / sample_h + 1.0 / sample_w + 1e-9
 
 
 def _scaled_span(start: int, length: int, r: float, limit: int) -> tuple[int, int]:

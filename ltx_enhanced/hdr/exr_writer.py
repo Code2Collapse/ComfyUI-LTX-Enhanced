@@ -122,9 +122,32 @@ def fps_fraction(fps_text: str) -> tuple[int, int]:
     return int(f.numerator), int(f.denominator or 1)
 
 
+HALF_MAX = 65504.0
+
+
+def finite_for_exr(a, precision: str):
+    """Make an (H, W, 3) float32 array storable without inf: values beyond the largest finite value of ``precision``
+    (half 65504; ACEScct codes above ~1.468 decode past it, code 15 decodes to inf even in float32) are set to that
+    value with their sign. NaN is refused: it is not a light level. Returns (array, number of values clamped)."""
+    import numpy as np
+
+    a = np.asarray(a, dtype=np.float32)
+    if np.isnan(a).any():
+        raise ValueError(f"The frame has {int(np.isnan(a).sum())} NaN values; the decode is broken upstream (check the "
+                         "VAE decode and the transfer settings). Nothing was written for this frame.")
+    top = HALF_MAX if precision == "half" else float(np.finfo(np.float32).max)
+    over = np.abs(a) > top
+    n = int(over.sum())
+    if n:
+        a = np.clip(a, -top, top)
+    return a, n
+
+
 def write_exr(path: str, rgb, *, precision: str = "half", compression: str = "zip", output_space: str = "acescg",
-              fps: tuple[int, int] = (0, 1), attrs: dict | None = None) -> None:
-    """One RGB EXR frame (H, W, 3 float array). Raises with the reason on any failure."""
+              fps: tuple[int, int] = (0, 1), attrs: dict | None = None) -> int:
+    """One RGB EXR frame (H, W, 3 float array). Raises with the reason on any failure; a failed write leaves no
+    ``.part.exr`` behind. Returns how many values were beyond the precision's maximum and were clamped to it
+    (see finite_for_exr); 0 for an ordinary frame."""
     if precision not in PRECISIONS:
         raise ValueError(f"precision {precision!r}: use one of {PRECISIONS}.")
     if compression not in COMPRESSIONS:
@@ -139,6 +162,8 @@ def write_exr(path: str, rgb, *, precision: str = "half", compression: str = "zi
     a = np.ascontiguousarray(np.asarray(rgb, dtype=np.float32))
     if a.ndim != 3 or a.shape[2] != 3:
         raise ValueError(f"write_exr expects (H, W, 3); got {a.shape}.")
+    a, clamped = finite_for_exr(a, precision)
+    a = np.ascontiguousarray(a)
     h, w = int(a.shape[0]), int(a.shape[1])
     spec = oiio.ImageSpec(w, h, 3, oiio.HALF if precision == "half" else oiio.FLOAT)
     spec.channelnames = ("R", "G", "B")
@@ -156,12 +181,29 @@ def write_exr(path: str, rgb, *, precision: str = "half", compression: str = "zi
     tmp = path + ".part.exr"
     out = oiio.ImageOutput.create(tmp)
     if out is None or not out.open(tmp, spec):
+        _remove_quietly(tmp)
         raise RuntimeError(f"Could not open {tmp} for writing: {oiio.geterror()}")
-    ok = out.write_image(a)
-    out.close()
-    if not ok:
-        raise RuntimeError(f"Writing {tmp} failed: {oiio.geterror()}")
-    os.replace(tmp, path)          # never leave a half-written frame under the real name
+    done = False
+    try:
+        try:
+            ok = out.write_image(a)
+        finally:
+            out.close()            # always, so Windows releases the file before a retry
+        if not ok:
+            raise RuntimeError(f"Writing {tmp} failed: {oiio.geterror()}")
+        os.replace(tmp, path)      # never leave a half-written frame under the real name
+        done = True
+    finally:
+        if not done:
+            _remove_quietly(tmp)   # a failed write leaves no .part.exr for QC to hash
+    return clamped
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def fingerprint(frames: torch.Tensor) -> str:
