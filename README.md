@@ -154,6 +154,10 @@ memory budget. Behaviour on a real GPU is still to be measured.
   - pad → crop-back returns the exact source size;
   - Sigma Check reports the NaN schedule from a DCP-4K latent, or stops the run with the message.
 
+## Tip: guide frames and padding
+
+Pad Frames grows the clip to the next 8n+1 frames, and Crop Back removes those extra frames again. In core's add-guide node `frame_idx = -1` means the last *padded* frame, which Crop Back drops: for a 90-frame source that is frame 96. To guide the last delivered frame, set `frame_idx` to source frames - 1 (89 here). Crop Back now also returns exactly the source size after fractional rescales (0.5x, 1.25x, 1.5x, 2.5x); before 2026-12-04 it could be one pixel off.
+
 ## What it works with
 
 The pack runs inside ComfyUI and uses the LTX support that you install yourself: ComfyUI core's own LTX nodes, or [Lightricks/ComfyUI-LTXVideo](https://github.com/Lightricks/ComfyUI-LTXVideo). It connects to them only through the node graph, by passing models, latents, conditioning and images between nodes. It contains no Lightricks code. It never downloads or bundles model weights.

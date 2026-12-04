@@ -9,6 +9,7 @@ IMAGE tensors are [F, H, W, C] floats in 0..1 (ComfyUI layout); MASK tensors are
 """
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 
 import torch
@@ -245,9 +246,17 @@ def crop_back(images: torch.Tensor, plan: PadPlan, region: str = "content") -> t
         raise ValueError(f"The decoded clip has {f} frames, fewer than the source's {plan.src_frames}. "
                          "Something upstream dropped frames.")
     b = plan.content if region == "content" else plan.delivery
-    x0, y0 = round(b.x * rw), round(b.y * rh)
-    x1, y1 = round((b.x + b.w) * rw), round((b.y + b.h) * rh)
+    x0, x1 = _scaled_span(b.x, b.w, rw, w)
+    y0, y1 = _scaled_span(b.y, b.h, rh, h)
     return images[:plan.src_frames, y0:y1, x0:x1, :]
+
+
+def _scaled_span(start: int, length: int, r: float, limit: int) -> tuple[int, int]:
+    """Start and end of a box side on frames scaled by ``r``. The size is round-half-up(length * r), at least 1, so it
+    never depends on where the box sits (rounding both ends separately did: L7.104); integer scales are exact."""
+    n = max(1, min(int(limit), math.floor(length * r + 0.5)))
+    a = min(max(0, math.floor(start * r + 0.5)), int(limit) - n)
+    return a, a + n
 
 
 def summary(plan: PadPlan) -> str:
