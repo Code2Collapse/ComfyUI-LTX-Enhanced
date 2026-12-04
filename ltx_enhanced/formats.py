@@ -17,7 +17,11 @@ are intentionally absent until each sensor mode is verified; a custom size and P
 """
 from __future__ import annotations
 
+import json
+import logging
 import math
+import os
+import re
 from dataclasses import dataclass, field
 from fractions import Fraction
 
@@ -150,16 +154,110 @@ def _build() -> dict[str, Format]:
 
 REGISTRY: dict[str, Format] = _build()
 
+# --- user formats (L7.116 part 2) ------------------------------------------------------------------------------
+# Saved as JSON in the ComfyUI user directory: <user dir>/default/ltx_enhanced/formats.json, schema
+# {"schema": 1, "formats": [{"name": str, "width": int, "height": int, "par": number|str}]}. The front end reads and
+# writes it through core's own user-scoped /userdata route (no route of ours). Built-in labels always win.
+_LOG = logging.getLogger("ltx_enhanced")
+USER_FILE = "ltx_enhanced/formats.json"
+USER_GROUP = "User"
+MAX_USER_FORMATS = 500
+MAX_SIDE = 16384
+_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ .:()+-]{0,63}$")
+_cache: dict = {"key": None, "formats": []}
 
-def labels() -> list[str]:
-    return list(REGISTRY)
+
+def validate_user_formats(obj) -> tuple[list[Format], list[str]]:
+    """Parse a user formats document (dict with "formats", or a bare list). Returns (formats, problems); an invalid
+    entry is skipped with a reason, never raised, so one bad row costs only itself."""
+    rows = obj.get("formats") if isinstance(obj, dict) else obj
+    if not isinstance(rows, list):
+        return [], ["expected {\"formats\": [...]} or a list of formats"]
+    out: list[Format] = []
+    problems: list[str] = []
+    seen: set[str] = set()
+    for i, row in enumerate(rows):
+        if len(out) >= MAX_USER_FORMATS:
+            problems.append(f"more than {MAX_USER_FORMATS} formats; the rest are ignored")
+            break
+        try:
+            if not isinstance(row, dict):
+                raise ValueError("not an object")
+            name = str(row.get("name", "")).strip()
+            if not _NAME_RE.match(name):
+                raise ValueError(f"bad name {name!r} (letters, digits, space and _ . : ( ) + -; up to 64 characters)")
+            w, h = row.get("width"), row.get("height")
+            if not all(isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= MAX_SIDE for v in (w, h)):
+                raise ValueError(f"width and height must be whole numbers from 1 to {MAX_SIDE}")
+            par = parse_par(row.get("par", 1))
+            if not Fraction(1, 10) <= par <= 10:
+                raise ValueError("par must be between 0.1 and 10")
+            f = Format(name, int(w), int(h), par, USER_GROUP)
+            if f.label in REGISTRY:
+                raise ValueError(f"{f.label!r} is a built-in format")
+            if f.label in seen:
+                raise ValueError(f"{f.label!r} is listed twice")
+            seen.add(f.label)
+            out.append(f)
+        except (ValueError, TypeError, ZeroDivisionError) as exc:
+            problems.append(f"format {i + 1}: {exc}")
+    return out, problems
 
 
-def get(key: str) -> Format:
+def user_formats_path() -> str | None:
+    """The user formats file, or None outside ComfyUI."""
+    try:
+        import folder_paths  # noqa: PLC0415 - ComfyUI only
+        return os.path.join(folder_paths.get_user_directory(), "default", *USER_FILE.split("/"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def load_user_formats(path: str | None = None) -> list[Format]:
+    """User formats from ``path`` (default: user_formats_path()), cached on (path, mtime, size). Never raises: a
+    missing file is no formats, a broken one logs a warning."""
+    path = path or user_formats_path()
+    if not path:
+        return []
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    key = (path, st.st_mtime_ns, st.st_size)
+    if _cache["key"] == key:
+        return list(_cache["formats"])
+    try:
+        if st.st_size > 1_000_000:
+            raise ValueError("file larger than 1 MB")
+        with open(path, encoding="utf-8") as fh:
+            found, problems = validate_user_formats(json.load(fh))
+    except (OSError, ValueError) as exc:
+        found, problems = [], [str(exc)]
+    for p in problems:
+        _LOG.warning("LTX-Enhanced user formats (%s): %s", path, p)
+    _cache.update(key=key, formats=found)
+    return list(found)
+
+
+def _all(path: str | None = None) -> dict[str, Format]:
+    reg = dict(REGISTRY)
+    for f in load_user_formats(path):
+        reg.setdefault(f.label, f)
+    return reg
+
+
+def labels(path: str | None = None) -> list[str]:
+    """Built-in labels (fixed order), then the user's."""
+    return list(_all(path))
+
+
+def get(key: str, path: str | None = None) -> Format:
     """A format by its label ("2K_DCP 2048x1080") or, for a unique name, by its bare name ("2K_DCP")."""
-    if key in REGISTRY:
-        return REGISTRY[key]
-    hits = [f for f in REGISTRY.values() if f.name == key]
+    reg = _all(path)
+    if key in reg:
+        return reg[key]
+    # bare names resolve among the built-ins first, so a user format can never make an old lookup ambiguous
+    hits = [f for f in REGISTRY.values() if f.name == key] or [f for f in reg.values() if f.name == key]
     if len(hits) == 1:
         return hits[0]
     raise KeyError(f"unknown format {key!r}" + (" (ambiguous name; use the full label)" if hits else ""))

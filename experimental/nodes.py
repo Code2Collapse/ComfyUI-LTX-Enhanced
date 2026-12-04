@@ -12,7 +12,7 @@ import logging
 import torch
 
 from ..ltx_enhanced import formats, padding
-from ..ltx_enhanced.geometry import LTXV, LatentGeometry
+from ..ltx_enhanced.geometry import DEFAULT_FAMILY, LTXV, MODEL_FAMILIES, LatentGeometry, family_geometry
 from ..ltx_enhanced.plan import Plan, make_run_plan
 from ..ltx_enhanced.schedule import check_sigmas
 from ..ltx_enhanced.tiled_call import OOM_ACTIONS, TiledCall, TileSettings, disabled
@@ -25,7 +25,13 @@ LABEL = "Experimental: implemented and tested on CPU, not yet benchmarked on rea
 
 TARGET_CHOICES = list(padding.TARGETS)
 USE_TARGET = "use target"
-FORMAT_CHOICES = [USE_TARGET] + formats.labels()
+FORMAT_CHOICES = [USE_TARGET] + formats.labels()   # built-ins at import; INPUT_TYPES re-reads the user formats
+
+
+def _format_choices() -> list[str]:
+    """'use target', the built-in formats, then the user's saved formats (L7.116 part 2; re-read on every node-list
+    refresh, cached on the file's mtime)."""
+    return [USE_TARGET] + formats.labels()
 RASTER_CHOICES = {"working (square pixels)": "working", "delivery format raster": "delivery",
                   "source raster": "source"}
 
@@ -66,11 +72,12 @@ def _delivery(fmt: str, target: str, custom_w: int, custom_h: int, src_w: int, s
 def _format_inputs() -> dict:
     """Optional, appended inputs (L7.116): old saves and API prompts without them keep the old behaviour."""
     return {
-        "format": (FORMAT_CHOICES, {"default": USE_TARGET, "tooltip":
+        "format": (_format_choices(), {"default": USE_TARGET, "tooltip":
                    "Named VFX delivery format (Nuke defaults, DCI 2K/4K/8K Flat and Scope, UHD 4K/8K, anamorphic with "
                    "pixel aspect, and exact aspect-ratio sizes). It overrides target / custom size. LTX samples a "
                    "square-pixel canvas rounded up to the model stride; LTXE Crop Back returns the exact size. "
-                   "'use target' keeps the target input."}),
+                   "'use target' keeps the target input. Your own formats (right-click the node: save / import / "
+                   "export custom formats) are listed at the end."}),
         "pixel_aspect": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 10.0, "step": 0.001, "tooltip":
                          "Pixel aspect ratio of the delivered raster when format is 'use target' (2.0 = 2x anamorphic). "
                          "The canvas is sampled in square pixels; Crop Back's 'delivery format raster' squeezes it "
@@ -79,14 +86,24 @@ def _format_inputs() -> dict:
                                 "Pixel aspect ratio of the source frames (2.0 = squeezed 2x anamorphic plate). The "
                                 "source is resampled to square pixels before fitting; Crop Back's 'source raster' "
                                 "returns it at its own size and pixel aspect."}),
+        # L7.116 part 2, appended after the part 1 inputs
+        "handle_frames": ("INT", {"default": 0, "min": 0, "max": 256, "step": 1, "tooltip":
+                          "Quality handles: frames sampled before and after the clip (a mirror of its motion) so its "
+                          "first and last frames are not the model's weakest edge frames. LTXE Crop Back removes them "
+                          "again. 0 = off (the old output); 16 is a good start. A guide's frame_idx shifts by this many "
+                          "frames."}),
+        "model_family": (list(MODEL_FAMILIES), {"default": DEFAULT_FAMILY, "tooltip":
+                         "Stride (pixels per latent cell, frames per latent frame) when no VAE is connected. A "
+                         "connected VAE always wins. Every LTX family uses 32 px cells and 8n+1 frames (checked "
+                         "against ComfyUI core)."}),
     }
 
 
-def _geometry(vae) -> LatentGeometry:
+def _geometry(vae, family: str | None = None) -> LatentGeometry:
     """Scale factors from the VAE when one is connected (its downscale formula: frames, height, width), otherwise the
-    LTX geometry (8, 32, 32)."""
+    model family's registry entry (default: the LTX geometry 8, 32, 32)."""
     if vae is None:
-        return LTXV
+        return family_geometry(family) if family else LTXV
     f = getattr(vae, "downscale_index_formula", None)
     if not (isinstance(f, (tuple, list)) and len(f) == 3 and all(isinstance(v, int) and v > 0 for v in f)):
         raise ValueError("This VAE does not report its video scale factors (frames, height, width), so the plan "
@@ -157,11 +174,13 @@ class LTXEResolutionPlan:
                              **_format_inputs()}}
 
     def run(self, width, height, frames, target, custom_width, custom_height, fit, pad_mode, pad_value, placement,
-            tile_width, tile_height, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0):
+            tile_width, tile_height, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0,
+            handle_frames=0, model_family=DEFAULT_FAMILY):
         d = _delivery(format, target, custom_width, custom_height, width, height, pixel_aspect, source_pixel_aspect)
         plan = make_run_plan(width, height, frames, tile_w_px=tile_width or None,
                              tile_h_px=tile_height or None, fit=fit, mode=pad_mode, value=pad_value,
-                             placement=placement, geometry=_geometry(vae), **d)
+                             placement=placement, geometry=_geometry(vae, model_family),
+                             handle_frames=int(handle_frames or 0), **d)
         out = _outputs(plan)
         return {"ui": {"text": [out[-1]]}, "result": out}
 
@@ -195,14 +214,15 @@ class LTXEPadFrames:
                              **_format_inputs()}}
 
     def run(self, images, target, custom_width, custom_height, fit, pad_mode, pad_value, placement, tile_width,
-            tile_height, mask=None, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0):
+            tile_height, mask=None, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0,
+            handle_frames=0, model_family=DEFAULT_FAMILY):
         if images.ndim == 3:
             images = images.unsqueeze(0)
         f, h, w = images.shape[:3]
         d = _delivery(format, target, custom_width, custom_height, w, h, pixel_aspect, source_pixel_aspect)
         plan = make_run_plan(w, h, f, tile_w_px=tile_width or None, tile_h_px=tile_height or None,
-                             fit=fit, mode=pad_mode, value=pad_value, placement=placement, geometry=_geometry(vae),
-                             **d)
+                             fit=fit, mode=pad_mode, value=pad_value, placement=placement,
+                             geometry=_geometry(vae, model_family), handle_frames=int(handle_frames or 0), **d)
         padded = padding.pad_images(images, plan.pad)
         if mask is None:
             out_mask = torch.zeros(padded.shape[:3], dtype=torch.float32)

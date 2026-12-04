@@ -54,3 +54,25 @@ class LatentGeometry:
 LTXV = LatentGeometry()     # LTX-Video 0.9.x
 LTXAV = LatentGeometry()    # LTX-2 / 2.3 / 2.5: same video-stream geometry; audio is a separate stream
 PRESETS = {"LTXV": LTXV, "LTXAV": LTXAV}
+
+# Per-model stride registry (L7.116 part 2), used when no VAE is connected (a connected VAE's own
+# downscale_index_formula always wins). Verified against ComfyUI core (0.39, owner stack), never guessed:
+# comfy/sd.py sets downscale_index_formula = (8, 32, 32) for the Lightricks LTX-Video VideoVAE and for the LTX-2
+# CausalDiffusionVAE; comfy/latent_formats.py LTXV has spacial 32 / temporal 8 and LTXAV subclasses LTXV.
+# Only families whose numbers were checked there are listed. The first entry is the default (= old behaviour).
+DEFAULT_FAMILY = "auto (VAE, else LTX)"
+MODEL_FAMILIES = {
+    DEFAULT_FAMILY: LTXV,
+    "LTX-Video 0.9.x": LTXV,
+    "LTX-2 / 2.3 / 2.5": LTXAV,
+}
+
+
+def family_geometry(family: str | None) -> LatentGeometry:
+    """The stride of a model family from MODEL_FAMILIES (empty / None = the default)."""
+    if not family:
+        return MODEL_FAMILIES[DEFAULT_FAMILY]
+    try:
+        return MODEL_FAMILIES[family]
+    except KeyError:
+        raise ValueError(f"Unknown model family {family!r}; choose one of: {', '.join(MODEL_FAMILIES)}") from None

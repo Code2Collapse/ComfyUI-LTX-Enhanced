@@ -69,6 +69,10 @@ class PadPlan:
     coded_w: int = 0
     coded_h: int = 0
     format_name: str = ""
+    # L7.116 part 2 (appended, 0 = plans made before handles): quality handles, frames sampled before and after the
+    # source (temporal mirror of the clip) and removed again by crop_back.
+    head_frames: int = 0
+    tail_frames: int = 0
 
     @property
     def square_src(self) -> tuple[int, int]:
@@ -76,7 +80,8 @@ class PadPlan:
 
     @property
     def frames_after(self) -> int:
-        return self.sample_frames - self.src_frames
+        """Frames repeated at the end only to reach 8k+1 (after any tail handle)."""
+        return self.sample_frames - self.src_frames - self.head_frames - self.tail_frames
 
     @property
     def pad_left(self) -> int:
@@ -116,7 +121,7 @@ def _place(outer: int, inner: int, placement: str) -> int:
 def make_plan(src_w: int, src_h: int, src_frames: int, deliver_w: int | None = None, deliver_h: int | None = None,
               fit: str = "pad", mode: str = "reflect", value: float = 0.0, placement: str = "center",
               geometry: LatentGeometry = LTXV, src_par=1.0, deliver_par=1.0, coded_w: int = 0, coded_h: int = 0,
-              format_name: str = "") -> PadPlan:
+              format_name: str = "", handle_frames: int = 0) -> PadPlan:
     """Plan how a ``src_w`` x ``src_h`` x ``src_frames`` clip goes into the model's aligned canvas.
 
     ``deliver_w`` / ``deliver_h`` is the frame size that is delivered after crop-back (None = the source size).
@@ -127,6 +132,9 @@ def make_plan(src_w: int, src_h: int, src_frames: int, deliver_w: int | None = N
     doubles the width) and every fit works on that square raster. ``deliver_w`` / ``deliver_h`` are square-pixel
     sizes; ``deliver_par`` / ``coded_w`` / ``coded_h`` / ``format_name`` only record the delivery raster so that
     crop_back can return to it.
+
+    ``handle_frames`` (quality handles) adds that many frames before and after the source (a temporal mirror of the
+    clip); the frame count is then rounded up to 8k+1 as before and crop_back removes all of them. 0 = no handles.
     """
     if fit not in FITS:
         raise ValueError(f"fit must be one of {', '.join(FITS)}; got {fit!r}")
@@ -136,6 +144,9 @@ def make_plan(src_w: int, src_h: int, src_frames: int, deliver_w: int | None = N
         raise ValueError(f"placement must be one of {', '.join(PLACEMENTS)}; got {placement!r}")
     if min(src_w, src_h, src_frames) < 1:
         raise ValueError(f"the source must have a size and at least one frame, got {src_w}x{src_h}x{src_frames}")
+    handle_frames = int(handle_frames or 0)
+    if handle_frames < 0:
+        raise ValueError(f"handle_frames must be 0 or more, got {handle_frames}")
     sq_w, sq_h = square_size(src_w, src_h, src_par)
     deliver_w = int(deliver_w or sq_w)
     deliver_h = int(deliver_h or sq_h)
@@ -167,10 +178,11 @@ def make_plan(src_w: int, src_h: int, src_frames: int, deliver_w: int | None = N
                   crop.w, crop.h)
     return PadPlan(src_w=int(src_w), src_h=int(src_h), src_frames=int(src_frames), fit=fit, scale=float(scale),
                    scaled_w=scaled_w, scaled_h=scaled_h, crop=crop, deliver_w=deliver_w, deliver_h=deliver_h,
-                   sample_w=sample_w, sample_h=sample_h, sample_frames=geometry.aligned_frames(int(src_frames)),
+                   sample_w=sample_w, sample_h=sample_h, sample_frames=geometry.aligned_frames(int(src_frames) + 2 * handle_frames),
                    content=content, delivery=delivery, mode=mode, value=float(value), placement=placement,
                    src_par=float(src_par), deliver_par=float(deliver_par), coded_w=int(coded_w or 0),
-                   coded_h=int(coded_h or 0), format_name=str(format_name or ""))
+                   coded_h=int(coded_h or 0), format_name=str(format_name or ""), head_frames=handle_frames,
+                   tail_frames=handle_frames)
 
 
 def _index_map(n: int, before: int, after: int, mode: str, device) -> torch.Tensor:
@@ -225,9 +237,7 @@ def pad_images(images: torch.Tensor, plan: PadPlan) -> torch.Tensor:
     c = plan.crop
     x = x[:, c.y:c.y + c.h, c.x:c.x + c.w, :]
     x = _pad_spatial(x, plan, 1, 2, plan.mode, plan.value)
-    if plan.frames_after:   # repeat the last frame: no reversed motion; dropped again by crop_back
-        x = torch.cat([x, x[-1:].expand(plan.frames_after, *x.shape[1:])], dim=0)
-    return x
+    return _pad_temporal(x, plan)
 
 
 def pad_masks(masks: torch.Tensor, plan: PadPlan, mode: str = "replicate", value: float = 0.0) -> torch.Tensor:
@@ -245,6 +255,16 @@ def pad_masks(masks: torch.Tensor, plan: PadPlan, mode: str = "replicate", value
     c = plan.crop
     x = x[:, c.y:c.y + c.h, c.x:c.x + c.w]
     x = _pad_spatial(x, plan, 1, 2, mode, value)
+    return _pad_temporal(x, plan)
+
+
+def _pad_temporal(x: torch.Tensor, plan: PadPlan) -> torch.Tensor:
+    """[head handle][source][tail handle][repeat of the last frame up to 8k+1]. Handles mirror the clip in time
+    (without repeating the edge frame); the alignment repeat holds the last frame (no reversed motion). All of it is
+    dropped again by crop_back."""
+    if plan.head_frames or plan.tail_frames:
+        ti = _index_map(x.shape[0], plan.head_frames, plan.tail_frames, "reflect", x.device)
+        x = x.index_select(0, ti)
     if plan.frames_after:
         x = torch.cat([x, x[-1:].expand(plan.frames_after, *x.shape[1:])], dim=0)
     return x
@@ -276,13 +296,14 @@ def crop_back(images: torch.Tensor, plan: PadPlan, region: str = "content", rast
     if abs(rh - rw) > 1e-6:
         raise ValueError(f"The decoded frames are {w}x{h}, which is not a uniform scale of the planned canvas "
                          f"{plan.sample_w}x{plan.sample_h}. Crop back needs the frames the plan was made for.")
-    if f < plan.src_frames:
-        raise ValueError(f"The decoded clip has {f} frames, fewer than the source's {plan.src_frames}. "
-                         "Something upstream dropped frames.")
+    head = plan.head_frames
+    if f < head + plan.src_frames:
+        raise ValueError(f"The decoded clip has {f} frames, fewer than the source's {plan.src_frames}"
+                         + (f" after {head} handle frames" if head else "") + ". Something upstream dropped frames.")
     b = plan.content if region == "content" else plan.delivery
     x0, x1 = _scaled_span(b.x, b.w, rw, w)
     y0, y1 = _scaled_span(b.y, b.h, rh, h)
-    out = images[:plan.src_frames, y0:y1, x0:x1, :]
+    out = images[head:head + plan.src_frames, y0:y1, x0:x1, :]
     if raster == "working":
         return out
     if raster == "delivery":
@@ -319,6 +340,8 @@ def summary(plan: PadPlan) -> str:
     lines += [f"delivered   {plan.deliver_w}x{plan.deliver_h}",
               f"sampled     {plan.sample_w}x{plan.sample_h}, {plan.sample_frames} frames "
               f"(+{plan.frames_after} repeated at the end, dropped after decode)",
+              *([f"handles     {plan.head_frames} before + {plan.tail_frames} after (mirrored, removed by Crop Back; "
+                 f"a guide frame_idx shifts by {plan.head_frames})"] if plan.head_frames or plan.tail_frames else []),
               f"padding     left {plan.pad_left}, top {plan.pad_top}, right {plan.pad_right}, bottom {plan.pad_bottom} "
               f"px ({plan.mode}{'' if plan.mode != 'constant' else f' {plan.value:g}'}, {plan.placement})"]
     return "\n".join(lines)

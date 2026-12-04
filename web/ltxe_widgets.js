@@ -12,6 +12,8 @@ const NODE_IDS = new Set(["LTXE_ResolutionPlan", "LTXE_PadFrames"]);
 const RULES = [
   { control: "target", show: (v) => v === "custom", widgets: ["custom_width", "custom_height"] },
   { control: "pad_mode", show: (v) => v === "constant", widgets: ["pad_value"] },
+  // L7.116 part 2: a named format brings its own pixel aspect; pixel_aspect matters only for "use target"
+  { control: "format", show: (v) => v === "use target", widgets: ["pixel_aspect"] },
 ];
 
 const byName = (node, name) => node.widgets?.find((w) => w.name === name);
