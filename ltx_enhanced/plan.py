@@ -83,9 +83,10 @@ class Plan:
 def make_run_plan(src_w: int, src_h: int, src_frames: int, deliver_w: int | None = None, deliver_h: int | None = None,
                   tile_w_px: int | None = None, tile_h_px: int | None = None, min_overlap_px: int | None = None,
                   fit: str = "pad", mode: str = "reflect", value: float = 0.0, placement: str = "center",
-                  geometry: LatentGeometry = LTXV) -> Plan:
+                  geometry: LatentGeometry = LTXV, **formats) -> Plan:
+    """``formats``: make_plan's format keywords (src_par, deliver_par, coded_w, coded_h, format_name)."""
     pad = make_plan(src_w, src_h, src_frames, deliver_w, deliver_h, fit=fit, mode=mode, value=value,
-                    placement=placement, geometry=geometry)
+                    placement=placement, geometry=geometry, **formats)
     s = geometry.spatial
     rows, cols = pad.sample_h // s, pad.sample_w // s
     th = rows if not tile_h_px else max(1, geometry.aligned_size(tile_h_px) // s)

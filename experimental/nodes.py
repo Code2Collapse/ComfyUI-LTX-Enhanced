@@ -11,7 +11,7 @@ import logging
 
 import torch
 
-from ..ltx_enhanced import padding
+from ..ltx_enhanced import formats, padding
 from ..ltx_enhanced.geometry import LTXV, LatentGeometry
 from ..ltx_enhanced.plan import Plan, make_run_plan
 from ..ltx_enhanced.schedule import check_sigmas
@@ -24,6 +24,10 @@ WRAPPER_KEY = "ltx_enhanced.tiles"
 LABEL = "Experimental: implemented and tested on CPU, not yet benchmarked on real LTX weights."
 
 TARGET_CHOICES = list(padding.TARGETS)
+USE_TARGET = "use target"
+FORMAT_CHOICES = [USE_TARGET] + formats.labels()
+RASTER_CHOICES = {"working (square pixels)": "working", "delivery format raster": "delivery",
+                  "source raster": "source"}
 
 
 def _deliver(target: str, custom_w: int, custom_h: int, src_w: int, src_h: int) -> tuple[int, int]:
@@ -31,6 +35,51 @@ def _deliver(target: str, custom_w: int, custom_h: int, src_w: int, src_h: int) 
         return int(custom_w), int(custom_h)
     size = padding.TARGETS[target]
     return size if size else (int(src_w), int(src_h))
+
+
+def _delivery(fmt: str, target: str, custom_w: int, custom_h: int, src_w: int, src_h: int, pixel_aspect: float,
+              source_pixel_aspect: float) -> dict:
+    """make_plan keywords for the delivered frame (L7.116). A named format wins over target / custom size and brings
+    its own pixel aspect; otherwise the target size is the delivery raster at ``pixel_aspect`` ("source size" keeps
+    the source's pixel aspect unless ``pixel_aspect`` is set). With every default, this is the old target path."""
+    src_par = formats.parse_par(source_pixel_aspect or 1.0)
+    if fmt and fmt != USE_TARGET:
+        try:
+            f = formats.get(fmt)
+        except KeyError:
+            raise ValueError(f"Unknown format {fmt!r}. Pick one from the list, or 'use target' with a custom size "
+                             "and pixel_aspect.") from None
+        cw, ch, par, name = f.width, f.height, f.par, f.label
+    else:
+        cw, ch = _deliver(target, custom_w, custom_h, src_w, src_h)
+        par = formats.parse_par(pixel_aspect or 1.0)
+        if par == 1 and target == "source size":
+            par = src_par
+        name = ""
+    dw, dh = formats.square_size(cw, ch, par)
+    kw = {"src_par": float(src_par)}
+    if name or par != 1:
+        kw.update(deliver_par=float(par), coded_w=int(cw), coded_h=int(ch), format_name=name)
+    return {"deliver_w": dw, "deliver_h": dh, **kw}
+
+
+def _format_inputs() -> dict:
+    """Optional, appended inputs (L7.116): old saves and API prompts without them keep the old behaviour."""
+    return {
+        "format": (FORMAT_CHOICES, {"default": USE_TARGET, "tooltip":
+                   "Named VFX delivery format (Nuke defaults, DCI 2K/4K/8K Flat and Scope, UHD 4K/8K, anamorphic with "
+                   "pixel aspect, and exact aspect-ratio sizes). It overrides target / custom size. LTX samples a "
+                   "square-pixel canvas rounded up to the model stride; LTXE Crop Back returns the exact size. "
+                   "'use target' keeps the target input."}),
+        "pixel_aspect": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 10.0, "step": 0.001, "tooltip":
+                         "Pixel aspect ratio of the delivered raster when format is 'use target' (2.0 = 2x anamorphic). "
+                         "The canvas is sampled in square pixels; Crop Back's 'delivery format raster' squeezes it "
+                         "back. A named format uses its own pixel aspect."}),
+        "source_pixel_aspect": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 10.0, "step": 0.001, "tooltip":
+                                "Pixel aspect ratio of the source frames (2.0 = squeezed 2x anamorphic plate). The "
+                                "source is resampled to square pixels before fitting; Crop Back's 'source raster' "
+                                "returns it at its own size and pixel aspect."}),
+    }
 
 
 def _geometry(vae) -> LatentGeometry:
@@ -56,7 +105,8 @@ def _common_inputs() -> dict:
     return {
         "target": (TARGET_CHOICES, {"default": TARGET_CHOICES[0], "tooltip":
                    "Delivered frame size. The sampled canvas is that size rounded up to a multiple of 32 "
-                   "(DCP 2K 1920x1080 is sampled at 1920x1088, DCP 4K 4096x2160 at 4096x2176)."}),
+                   "(DCP 2K 1920x1080 is sampled at 1920x1088, DCP 4K 4096x2160 at 4096x2176). The 'DCP 2K (1920x1080)' entry keeps its old name for saved "
+                   "workflows; the 2K DCI container (2048x1080) and the other VFX formats are in 'format'."}),
         "custom_width": ("INT", {"default": 1920, "min": 32, "max": 16384, "step": 1,
                                  "tooltip": "Delivered width when target is 'custom'."}),
         "custom_height": ("INT", {"default": 1080, "min": 32, "max": 16384, "step": 1,
@@ -103,14 +153,15 @@ class LTXEResolutionPlan:
             "frames": ("INT", {"default": 97, "min": 1, "max": 100000, "tooltip": "Frames to deliver."}),
             **_common_inputs()},
                 "optional": {"vae": ("VAE", {"tooltip": "Optional: read the scale factors from this VAE instead of assuming the LTX "
-                                 "geometry (32 px per cell, 8 frames per latent frame)."})}}
+                                 "geometry (32 px per cell, 8 frames per latent frame)."}),
+                             **_format_inputs()}}
 
     def run(self, width, height, frames, target, custom_width, custom_height, fit, pad_mode, pad_value, placement,
-            tile_width, tile_height, vae=None):
-        dw, dh = _deliver(target, custom_width, custom_height, width, height)
-        plan = make_run_plan(width, height, frames, dw, dh, tile_w_px=tile_width or None,
+            tile_width, tile_height, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0):
+        d = _delivery(format, target, custom_width, custom_height, width, height, pixel_aspect, source_pixel_aspect)
+        plan = make_run_plan(width, height, frames, tile_w_px=tile_width or None,
                              tile_h_px=tile_height or None, fit=fit, mode=pad_mode, value=pad_value,
-                             placement=placement, geometry=_geometry(vae))
+                             placement=placement, geometry=_geometry(vae), **d)
         out = _outputs(plan)
         return {"ui": {"text": [out[-1]]}, "result": out}
 
@@ -140,16 +191,18 @@ class LTXEPadFrames:
                 "optional": {"mask": ("MASK", {"tooltip": "Optional mask; padded with the same transform "
                                                           "(edge replicated)."}),
                              "vae": ("VAE", {"tooltip": "Optional: read the scale factors from this VAE instead of assuming the LTX "
-                                 "geometry (32 px per cell, 8 frames per latent frame)."})}}
+                                 "geometry (32 px per cell, 8 frames per latent frame)."}),
+                             **_format_inputs()}}
 
     def run(self, images, target, custom_width, custom_height, fit, pad_mode, pad_value, placement, tile_width,
-            tile_height, mask=None, vae=None):
+            tile_height, mask=None, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0):
         if images.ndim == 3:
             images = images.unsqueeze(0)
         f, h, w = images.shape[:3]
-        dw, dh = _deliver(target, custom_width, custom_height, w, h)
-        plan = make_run_plan(w, h, f, dw, dh, tile_w_px=tile_width or None, tile_h_px=tile_height or None,
-                             fit=fit, mode=pad_mode, value=pad_value, placement=placement, geometry=_geometry(vae))
+        d = _delivery(format, target, custom_width, custom_height, w, h, pixel_aspect, source_pixel_aspect)
+        plan = make_run_plan(w, h, f, tile_w_px=tile_width or None, tile_h_px=tile_height or None,
+                             fit=fit, mode=pad_mode, value=pad_value, placement=placement, geometry=_geometry(vae),
+                             **d)
         padded = padding.pad_images(images, plan.pad)
         if mask is None:
             out_mask = torch.zeros(padded.shape[:3], dtype=torch.float32)
@@ -178,11 +231,17 @@ class LTXECropBack:
             "plan": (PLAN_TYPE, {"tooltip": "The plan from LTXE Pad Frames or LTXE Resolution Plan."}),
             "region": (["content", "delivery"], {"default": "content", "tooltip":
                        "content: the source area. delivery: the full delivered frame (with any letterbox from "
-                       "fit-inside)."})}}
+                       "fit-inside)."})},
+                "optional": {"raster": (list(RASTER_CHOICES), {"default": "working (square pixels)", "tooltip":
+                             "working: square pixels, as cropped (the old behaviour). delivery format raster: the "
+                             "delivered frame resampled to the format's own size and pixel aspect (2K_Cinemascope "
+                             "-> 1828x1556; ignores region). source raster: the source area resampled to the source "
+                             "size and pixel aspect (ignores region). Square-pixel formats are never resampled."})}}
 
-    def run(self, images, plan, region):
+    def run(self, images, plan, region, raster="working (square pixels)"):
         p = Plan.from_dict(plan if isinstance(plan, dict) else json.loads(plan))
-        return (padding.crop_back(images, p.pad, region=region),)
+        mode = RASTER_CHOICES.get(raster, raster)
+        return (padding.crop_back(images, p.pad, region=region, raster=mode),)
 
 
 class LTXETiledModel:

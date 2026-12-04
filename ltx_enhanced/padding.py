@@ -15,11 +15,13 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.nn.functional as F
 
+from .formats import par_text, square_size
 from .geometry import LTXV, LatentGeometry
 
 PAD_MODES = ("reflect", "replicate", "constant")
 FITS = ("pad", "fit-inside", "crop-to-fill")
 PLACEMENTS = ("center", "top-left")
+RASTERS = ("working", "delivery", "source")
 
 # Delivered frame size -> name. The sampled canvas is the aligned size (DCP 2K 1920x1088, DCP 4K 4096x2176).
 TARGETS = {
@@ -59,6 +61,18 @@ class PadPlan:
     mode: str
     value: float
     placement: str
+    # L7.116 (appended, defaults = plans made before formats): pixel aspect of the source and of the delivery
+    # raster, the delivery raster in its own PAR (0 = deliver_w / deliver_h) and the chosen format's label.
+    # deliver_w / deliver_h above are always the square-pixel working size.
+    src_par: float = 1.0
+    deliver_par: float = 1.0
+    coded_w: int = 0
+    coded_h: int = 0
+    format_name: str = ""
+
+    @property
+    def square_src(self) -> tuple[int, int]:
+        return square_size(self.src_w, self.src_h, self.src_par)
 
     @property
     def frames_after(self) -> int:
@@ -101,12 +115,18 @@ def _place(outer: int, inner: int, placement: str) -> int:
 
 def make_plan(src_w: int, src_h: int, src_frames: int, deliver_w: int | None = None, deliver_h: int | None = None,
               fit: str = "pad", mode: str = "reflect", value: float = 0.0, placement: str = "center",
-              geometry: LatentGeometry = LTXV) -> PadPlan:
+              geometry: LatentGeometry = LTXV, src_par=1.0, deliver_par=1.0, coded_w: int = 0, coded_h: int = 0,
+              format_name: str = "") -> PadPlan:
     """Plan how a ``src_w`` x ``src_h`` x ``src_frames`` clip goes into the model's aligned canvas.
 
     ``deliver_w`` / ``deliver_h`` is the frame size that is delivered after crop-back (None = the source size).
     The sampled canvas is that size rounded up to the geometry's alignment, and the frame count is rounded up to
     the next 8k+1.
+
+    ``src_par`` is the pixel aspect of the source: a non-square source is first resampled to square pixels (PAR 2
+    doubles the width) and every fit works on that square raster. ``deliver_w`` / ``deliver_h`` are square-pixel
+    sizes; ``deliver_par`` / ``coded_w`` / ``coded_h`` / ``format_name`` only record the delivery raster so that
+    crop_back can return to it.
     """
     if fit not in FITS:
         raise ValueError(f"fit must be one of {', '.join(FITS)}; got {fit!r}")
@@ -116,22 +136,23 @@ def make_plan(src_w: int, src_h: int, src_frames: int, deliver_w: int | None = N
         raise ValueError(f"placement must be one of {', '.join(PLACEMENTS)}; got {placement!r}")
     if min(src_w, src_h, src_frames) < 1:
         raise ValueError(f"the source must have a size and at least one frame, got {src_w}x{src_h}x{src_frames}")
-    deliver_w = int(deliver_w or src_w)
-    deliver_h = int(deliver_h or src_h)
+    sq_w, sq_h = square_size(src_w, src_h, src_par)
+    deliver_w = int(deliver_w or sq_w)
+    deliver_h = int(deliver_h or sq_h)
 
     if fit == "pad":
-        if src_w > deliver_w or src_h > deliver_h:
+        if sq_w > deliver_w or sq_h > deliver_h:
             raise ValueError(
-                f"The source ({src_w}x{src_h}) is larger than the target frame ({deliver_w}x{deliver_h}). "
+                f"The source ({sq_w}x{sq_h} in square pixels) is larger than the target frame ({deliver_w}x{deliver_h}). "
                 "Choose fit 'fit-inside' to scale it down with its aspect ratio kept, or 'crop-to-fill' to crop it, "
                 "or pick a larger target.")
         scale = 1.0
     elif fit == "fit-inside":
-        scale = min(deliver_w / src_w, deliver_h / src_h)
+        scale = min(deliver_w / sq_w, deliver_h / sq_h)
     else:
-        scale = max(deliver_w / src_w, deliver_h / src_h)
-    scaled_w = src_w if scale == 1.0 else max(1, round(src_w * scale))
-    scaled_h = src_h if scale == 1.0 else max(1, round(src_h * scale))
+        scale = max(deliver_w / sq_w, deliver_h / sq_h)
+    scaled_w = sq_w if scale == 1.0 else max(1, round(sq_w * scale))
+    scaled_h = sq_h if scale == 1.0 else max(1, round(sq_h * scale))
     if fit == "fit-inside":     # rounding must never push the scaled source past the frame
         scaled_w, scaled_h = min(scaled_w, deliver_w), min(scaled_h, deliver_h)
     if fit == "crop-to-fill":
@@ -147,7 +168,9 @@ def make_plan(src_w: int, src_h: int, src_frames: int, deliver_w: int | None = N
     return PadPlan(src_w=int(src_w), src_h=int(src_h), src_frames=int(src_frames), fit=fit, scale=float(scale),
                    scaled_w=scaled_w, scaled_h=scaled_h, crop=crop, deliver_w=deliver_w, deliver_h=deliver_h,
                    sample_w=sample_w, sample_h=sample_h, sample_frames=geometry.aligned_frames(int(src_frames)),
-                   content=content, delivery=delivery, mode=mode, value=float(value), placement=placement)
+                   content=content, delivery=delivery, mode=mode, value=float(value), placement=placement,
+                   src_par=float(src_par), deliver_par=float(deliver_par), coded_w=int(coded_w or 0),
+                   coded_h=int(coded_h or 0), format_name=str(format_name or ""))
 
 
 def _index_map(n: int, before: int, after: int, mode: str, device) -> torch.Tensor:
@@ -227,14 +250,25 @@ def pad_masks(masks: torch.Tensor, plan: PadPlan, mode: str = "replicate", value
     return x
 
 
-def crop_back(images: torch.Tensor, plan: PadPlan, region: str = "content") -> torch.Tensor:
+def crop_back(images: torch.Tensor, plan: PadPlan, region: str = "content", raster: str = "working") -> torch.Tensor:
     """Remove the padding. ``region``: 'content' = the source area, 'delivery' = the delivered frame.
 
     Frames decoded at an integer or fractional multiple of the sampled size (for example after a 2x latent
     upscale) are cropped at the same relative position.
+
+    ``raster``: 'working' returns square pixels (as cropped). 'delivery' crops the delivered frame and resamples it
+    to the delivery raster in its own pixel aspect (2K_Cinemascope: 3656x1556 working -> 1828x1556). 'source' crops
+    the source area and resamples it to the source raster (a squeezed plate comes back squeezed, at its own size).
+    No resampling happens when the size already matches, so square-pixel paths stay pixel-exact.
     """
     if region not in ("content", "delivery"):
         raise ValueError(f"region must be 'content' or 'delivery'; got {region!r}")
+    if raster not in RASTERS:
+        raise ValueError(f"raster must be one of {', '.join(RASTERS)}; got {raster!r}")
+    if raster == "delivery":
+        region = "delivery"
+    elif raster == "source":
+        region = "content"
     if images.ndim != 4:
         raise ValueError(f"expected an IMAGE batch [frames, height, width, channels], got shape {tuple(images.shape)}")
     f, h, w = images.shape[:3]
@@ -248,7 +282,15 @@ def crop_back(images: torch.Tensor, plan: PadPlan, region: str = "content") -> t
     b = plan.content if region == "content" else plan.delivery
     x0, x1 = _scaled_span(b.x, b.w, rw, w)
     y0, y1 = _scaled_span(b.y, b.h, rh, h)
-    return images[:plan.src_frames, y0:y1, x0:x1, :]
+    out = images[:plan.src_frames, y0:y1, x0:x1, :]
+    if raster == "working":
+        return out
+    if raster == "delivery":
+        tw, th = (plan.coded_w or plan.deliver_w) * rw, (plan.coded_h or plan.deliver_h) * rh
+    else:
+        tw = plan.content.w * plan.src_w / plan.scaled_w * rw
+        th = plan.content.h * plan.src_h / plan.scaled_h * rh
+    return _resize(out, max(1, math.floor(tw + 0.5)), max(1, math.floor(th + 0.5)), channels_last=True)
 
 
 def _scaled_span(start: int, length: int, r: float, limit: int) -> tuple[int, int]:
@@ -261,6 +303,15 @@ def _scaled_span(start: int, length: int, r: float, limit: int) -> tuple[int, in
 
 def summary(plan: PadPlan) -> str:
     lines = [f"source      {plan.src_w}x{plan.src_h}, {plan.src_frames} frames"]
+    if plan.src_par != 1.0:
+        sw, sh = plan.square_src
+        lines.append(f"source PAR  {par_text(plan.src_par)} -> {sw}x{sh} square px")
+    if plan.format_name or plan.deliver_par != 1.0:
+        cw, ch = plan.coded_w or plan.deliver_w, plan.coded_h or plan.deliver_h
+        name = plan.format_name or f"custom {cw}x{ch}"
+        if " PAR " not in name:
+            name += f" PAR {par_text(plan.deliver_par)}"
+        lines.append(f"format      {name} -> working {plan.deliver_w}x{plan.deliver_h} square px")
     if plan.fit != "pad":
         lines.append(f"fit         {plan.fit}: scale {plan.scale:.4f} -> {plan.scaled_w}x{plan.scaled_h}"
                      + (f", keep {plan.crop.w}x{plan.crop.h} at ({plan.crop.x},{plan.crop.y})"
