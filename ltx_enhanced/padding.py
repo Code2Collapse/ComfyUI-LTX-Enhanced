@@ -331,6 +331,84 @@ def _scaled_span(start: int, length: int, r: float, limit: int) -> tuple[int, in
     return a, a + n
 
 
+# --- round-trip proof (idea #2, opt-in on LTXE Pad Frames; checked by LTXE Crop Back) ---------------------------------
+PROOF_VERSION = 1
+BORDER_PX = 1
+
+
+def _frame_bytes(x: torch.Tensor) -> bytes:
+    return x.detach().to(torch.float32).contiguous().cpu().numpy().tobytes()
+
+
+def _border(frame: torch.Tensor, px: int = BORDER_PX) -> torch.Tensor:
+    """The outer ``px``-pixel ring of one [H, W, C] frame (top rows, bottom rows, then the left and right columns
+    between them): the pixels next to the padding, where an off-by-one crop or a bleeding pad shows first."""
+    h = frame.shape[0]
+    p = max(1, min(int(px), (h + 1) // 2))
+    mid = frame[p:h - p] if h > 2 * p else frame[:0]
+    return torch.cat([frame[:p].reshape(-1, frame.shape[-1]), frame[h - p:].reshape(-1, frame.shape[-1]),
+                      mid[:, :px].reshape(-1, frame.shape[-1]), mid[:, -px:].reshape(-1, frame.shape[-1])])
+
+
+def digests(images: torch.Tensor) -> dict:
+    """SHA-256 of every frame and of every frame's border ring (float32 bytes, so a bit-exact copy hashes the same)."""
+    import hashlib
+
+    if images.ndim != 4:
+        raise ValueError(f"expected an IMAGE batch [frames, height, width, channels], got shape {tuple(images.shape)}")
+    frames, borders, total = [], [], hashlib.sha256()
+    for i in range(images.shape[0]):
+        f = hashlib.sha256(_frame_bytes(images[i])).hexdigest()
+        frames.append(f)
+        borders.append(hashlib.sha256(_frame_bytes(_border(images[i]))).hexdigest())
+        total.update(bytes.fromhex(f))
+    return {"shape": [int(v) for v in images.shape], "sha256": total.hexdigest(), "frame_sha256": frames,
+            "border_sha256": borders, "border_px": BORDER_PX}
+
+
+def roundtrip_proof(images: torch.Tensor, plan: PadPlan, padded: torch.Tensor) -> dict:
+    """What LTXE Crop Back needs to prove the source came back bit-exact: the source digests, plus a self-check that
+    crop_back(pad_images(source)) is the source itself (true whenever no resampling happens: fit 'pad', square
+    pixels)."""
+    proof = {"version": PROOF_VERSION, "source": digests(images)}
+    back = crop_back(padded, plan, region="content", raster="working")
+    same = tuple(back.shape) == tuple(images.shape) and torch.equal(back.to(images.dtype), images)
+    proof["pad_self_check"] = {"lossless": bool(same), "reason": (
+        "crop_back(pad) returns the source bit-exact" if same else
+        "the plan resamples the source (fit other than 'pad', or a pixel aspect other than 1), so the source pixels "
+        "cannot come back bit-exact; the hashes still show what changed")}
+    return proof
+
+
+def check_roundtrip(out: torch.Tensor, proof: dict | None, region: str, raster: str) -> dict:
+    """Compare Crop Back's output with the source digests a Pad Frames proof recorded."""
+    if not isinstance(proof, dict) or "source" not in proof:
+        return {"checked": False, "verdict": "NOT CHECKED", "reason": (
+            "the plan carries no round-trip proof; turn on roundtrip_proof on LTXE Pad Frames")}
+    src = proof["source"]
+    rep = {"checked": True, "region": region, "raster": raster, "source_sha256": src["sha256"],
+           "source_shape": src["shape"], "output_shape": [int(v) for v in out.shape],
+           "pad_self_check": proof.get("pad_self_check", {})}
+    if list(out.shape) != list(src["shape"]):
+        rep.update(verdict="NOT COMPARABLE", bit_exact=False, border_bit_exact=False, reason=(
+            "the output size differs from the source (region 'delivery', a raster resample or an upscale), so it "
+            "cannot be the source pixels; use region 'content' with the working or source raster"))
+        return rep
+    got = digests(out)
+    diff = [i for i, (a, b) in enumerate(zip(got["frame_sha256"], src["frame_sha256"])) if a != b]
+    bdiff = [i for i, (a, b) in enumerate(zip(got["border_sha256"], src["border_sha256"])) if a != b]
+    exact = got["sha256"] == src["sha256"]
+    rep.update(output_sha256=got["sha256"], bit_exact=exact, border_bit_exact=not bdiff,
+               frames_matching=len(got["frame_sha256"]) - len(diff), frames=len(got["frame_sha256"]),
+               differing_frames=diff[:32], border_differing_frames=bdiff[:32], border_px=src.get("border_px", 1),
+               verdict="LOSSLESS" if exact else "CHANGED")
+    if not exact:
+        rep["reason"] = ("source pixels changed (expected after a model pass or a resample; a pure pad -> crop "
+                         "round trip must be LOSSLESS)") if bdiff else (
+                         "the border ring is bit-exact but the interior changed")
+    return rep
+
+
 def summary(plan: PadPlan) -> str:
     lines = [f"source      {plan.src_w}x{plan.src_h}, {plan.src_frames} frames"]
     if plan.src_par != 1.0:

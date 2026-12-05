@@ -221,7 +221,79 @@ class CompositeSettings:
     generated_transfer: str = "acescct"
 
 
-def composite(source, generated, synth, s: CompositeSettings, shadow=None, custom=None):
+# --- specular roll-off (idea #12, opt-in, experimental: the look is NOT VERIFIED until a GPU A/B) --------------------
+# Luminance of linear AP1 (ACEScg): the Y row of the AP1 -> XYZ matrix (ACES TB-2014-004), written from the published
+# primaries; colorspace.rgb_to_xyz(AP1, ACES_WHITE)[1] gives the same numbers.
+AP1_LUMA = (0.2722287168, 0.6740817658, 0.0536895174)
+
+
+@dataclass(frozen=True)
+class RolloffSettings:
+    start_nits: float = 600.0           # roll-off begins where the brightest channel passes this
+    peak_nits: float = 1000.0           # the brightest channel approaches (never reaches) this
+    desaturate: float = 0.5             # how far the rolled-off part moves toward neutral (same luminance)
+    reference_white_nits: float = 100.0  # nits of linear 1.0 (the usual HDR convention: 1.0 = 100 nits)
+
+
+def _hue_deg(rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Hue angle (degrees) and chroma in a linear opponent space where neutral (R = G = B) has zero chroma."""
+    a = rgb[..., 0] - rgb[..., 1]
+    b = 0.5 * (rgb[..., 0] + rgb[..., 1]) - rgb[..., 2]
+    return torch.rad2deg(torch.atan2(b, a)), torch.sqrt(a * a + b * b)
+
+
+def specular_rolloff(lin: torch.Tensor, s: RolloffSettings):
+    """Hue-preserving shoulder on linear ACEScg [..., 3]. Below start_nits nothing changes (bit-identical). Above it,
+    the brightest channel M follows start + (peak - start) * (1 - exp(-(M - start) / (peak - start))) (slope 1 at the
+    start, so the curve joins smoothly; it never exceeds peak). The colour direction (channel ratios) is mixed toward
+    neutral grey of the same AP1 luminance by desaturate * (1 - exp(-x)) (0 at the start) and scaled so its brightest
+    channel equals the new M. Scaling and mixing toward neutral both stay on the same hue line, so the hue angle is
+    unchanged, and the output's brightest channel is the monotone curve itself. Returns (out, stats)."""
+    ref = float(s.reference_white_nits)
+    t, p = float(s.start_nits) / ref, float(s.peak_nits) / ref
+    if not (ref > 0 and 0 < t < p):
+        raise ValueError(f"Highlight roll-off needs 0 < start ({s.start_nits:g} nits) < peak ({s.peak_nits:g} nits) "
+                         "and a positive reference white; raise rolloff_peak_nits or lower rolloff_start_nits.")
+    d_max = float(s.desaturate)
+    if not 0.0 <= d_max <= 1.0:
+        raise ValueError(f"rolloff_desaturate must be between 0 and 1, got {d_max:g}.")
+    rgb = lin[..., :3].float()
+    M = rgb.amax(-1, keepdim=True)
+    over = M > t
+    x = (M - t).clamp(min=0.0) / (p - t)
+    k = 1.0 - torch.exp(-x)
+    Mn = t + (p - t) * k
+    # direction: the pixel's own channel ratios (max channel 1), eased toward neutral at the same AP1 luminance;
+    # pixels with no positive luminance keep their ratios. Then scaled so the brightest channel is exactly Mn, which
+    # keeps the shoulder monotone for every colour (a luminance-preserving mix alone made saturated blue highlights
+    # DARKER as they got brighter).
+    y = rgb / M.clamp(min=1e-12)
+    w = torch.tensor(AP1_LUMA, dtype=y.dtype, device=y.device)
+    Y = (y * w).sum(-1, keepdim=True)
+    d = torch.where(Y > 0, d_max * k, torch.zeros_like(k))
+    y = y + (Y - y) * d
+    y = y * (Mn / y.amax(-1, keepdim=True).clamp(min=1e-12))
+    out = torch.where(over, y, rgb)
+    sel = over[..., 0]
+    stats = {"settings": asdict(s), "pixels_rolled_off": int(sel.sum()),
+             "fraction_rolled_off": round(float(sel.float().mean()), 6) if sel.numel() else 0.0,
+             "max_nits_before": round(float(M.max()) * ref, 3) if M.numel() else 0.0,
+             "max_nits_after": round(float(out.amax(-1).max()) * ref, 3) if out.numel() else 0.0,
+             "max_hue_shift_deg": 0.0}
+    if bool(sel.any()):
+        h0, c0 = _hue_deg(rgb[sel])
+        h1, c1 = _hue_deg(out[sel])
+        ok = (c0 > 1e-4 * M[sel][..., 0]) & (c1 > 1e-6)        # hue is undefined on neutral pixels
+        if bool(ok.any()):
+            dh = (h1[ok] - h0[ok] + 180.0).remainder(360.0) - 180.0
+            stats["max_hue_shift_deg"] = round(float(dh.abs().max()), 6)
+    if lin.shape[-1] > 3:
+        out = torch.cat([out, lin[..., 3:].to(out.dtype)], dim=-1)
+    return out, stats
+
+
+def composite(source, generated, synth, s: CompositeSettings, shadow=None, custom=None,
+              rolloff: RolloffSettings | None = None):
     if source.shape[:3] != generated.shape[:3]:
         raise ValueError(f"Source {tuple(source.shape[:3])} and generated {tuple(generated.shape[:3])} differ in "
                          "frames or size: feed the same window (same plan, same index) at the same resolution.")
@@ -246,6 +318,9 @@ def composite(source, generated, synth, s: CompositeSettings, shadow=None, custo
     if s.color_match == "per_channel_gain":
         gains, counts = estimate_gain(src, gen, m)
         gen = gen / torch.tensor(gains, dtype=gen.dtype, device=gen.device).clamp(min=1e-6)
+    roll = None
+    if rolloff is not None:           # generated side only: where the mask is 0 the result stays exactly the source
+        gen, roll = specular_rolloff(gen, rolloff)
     m3 = m.unsqueeze(-1)
     final = src * (1.0 - m3) + gen * m3
     src_part, gen_part = src * (1.0 - m3), gen * m3
@@ -263,6 +338,10 @@ def composite(source, generated, synth, s: CompositeSettings, shadow=None, custo
         "note": ("preserved = exactly the source in the working space where the mask is 0; across encodings the "
                  "difference is float round-off, not bit-identical"),
     }
+    if roll is not None:              # key only present when the roll-off is on (default reports are unchanged)
+        roll["status"] = ("experimental: hue preservation is measured above; the look on real HDR is NOT VERIFIED "
+                          "(needs a GPU A/B)")
+        report["highlight_rolloff"] = roll
     alpha = source[..., 3:] if source.shape[-1] > 3 else None
     if alpha is not None:
         out = torch.cat([out, alpha.to(out.dtype)], dim=-1)

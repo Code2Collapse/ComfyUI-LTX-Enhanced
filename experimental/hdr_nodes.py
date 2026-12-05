@@ -423,6 +423,7 @@ class LTXEHDRPreservationComposite:
     @classmethod
     def INPUT_TYPES(cls):
         d = masks.CompositeSettings()
+        r = masks.RolloffSettings()
         return {"required": {
             "source": ("IMAGE", {"tooltip": "The source window as the model saw it (LTXE HDR Take Segment window, "
                                             "ACEScct)."}),
@@ -442,14 +443,43 @@ class LTXEHDRPreservationComposite:
                 "comes from LTXE HDR Shadow Recovery: its recovered shadows are already in the source, and this "
                 "mask would replace them with the generated frame.")}),
             "custom_mask": ("MASK", {"tooltip": "Optional: also take the generated image here."}),
+            # idea #12 (2026-12-05), appended last; off = the output is exactly what it was before
+            "highlight_rolloff": ("BOOLEAN", {"default": False, "tooltip": (
+                "Experimental, off by default (off = unchanged output). Rolls off the generated highlights above "
+                "rolloff_start_nits with a smooth shoulder toward rolloff_peak_nits, scaling R, G and B together and "
+                "easing them toward neutral, so the hue stays the same instead of turning neon. Only the generated "
+                "side is touched; the preserved source stays exact. The look is NOT VERIFIED on real HDR yet.")}),
+            "rolloff_start_nits": ("FLOAT", {"default": r.start_nits, "min": 1.0, "max": 10000.0, "step": 10.0,
+                                             "tooltip": "Where the roll-off begins, in nits (brightest channel); "
+                                                        "values below it are not changed at all."}),
+            "rolloff_peak_nits": ("FLOAT", {"default": r.peak_nits, "min": 1.0, "max": 10000.0, "step": 10.0,
+                                            "tooltip": "The level the highlights approach but never pass, in nits "
+                                                       "(e.g. 1000 for an HDR10 master); must be above the start."}),
+            "rolloff_desaturate": ("FLOAT", {"default": r.desaturate, "min": 0.0, "max": 1.0, "step": 0.05,
+                                             "tooltip": "How far rolled-off highlights ease toward neutral grey, more "
+                                                        "the brighter they are (0 = keep saturation; hue is kept "
+                                                        "either way)."}),
+            "reference_white_nits": ("FLOAT", {"default": r.reference_white_nits, "min": 1.0, "max": 10000.0,
+                                               "step": 1.0, "tooltip": "Nits of linear ACEScg 1.0, used to turn the "
+                                                                       "nit settings into linear values (100 = the "
+                                                                       "usual HDR convention)."}),
         }}
 
     def run(self, source, generated, synth_mask, source_transfer, generated_transfer, synth_mix, color_match,
-            shadow_mask=None, custom_mask=None):
+            shadow_mask=None, custom_mask=None, highlight_rolloff=False, rolloff_start_nits=600.0,
+            rolloff_peak_nits=1000.0, rolloff_desaturate=0.5, reference_white_nits=100.0):
         st = masks.CompositeSettings(synth_mix, color_match, source_transfer, generated_transfer)
-        out, m, sp, gp, rep = masks.composite(source, generated, synth_mask, st, shadow_mask, custom_mask)
+        roll = (masks.RolloffSettings(float(rolloff_start_nits), float(rolloff_peak_nits), float(rolloff_desaturate),
+                                      float(reference_white_nits)) if highlight_rolloff else None)
+        out, m, sp, gp, rep = masks.composite(source, generated, synth_mask, st, shadow_mask, custom_mask,
+                                              rolloff=roll)
         text = (f"gains {rep['gains']}; generated area {rep['mask_coverage'] * 100:.1f}%; preserved area matches the "
                 f"source exactly in ACEScg (max diff {rep['preserved_max_abs_diff_working']:.2g}).")
+        if roll is not None:
+            r = rep["highlight_rolloff"]
+            text += (f" Highlight roll-off (experimental): {r['pixels_rolled_off']} px, peak "
+                     f"{r['max_nits_before']:g} -> {r['max_nits_after']:g} nits, hue shift "
+                     f"{r['max_hue_shift_deg']:.2g} deg.")
         return {"ui": {"text": [text]}, "result": (out.contiguous(), m, sp, gp, masks.report_json(rep))}
 
 

@@ -224,7 +224,14 @@ class LTXEPadFrames:
                                                           "(edge replicated)."}),
                              "vae": ("VAE", {"tooltip": "Optional: read the scale factors from this VAE instead of assuming the LTX "
                                  "geometry (32 px per cell, 8 frames per latent frame)."}),
-                             **_format_inputs()}}
+                             **_format_inputs(),
+                             # idea #2 (2026-12-05), appended last; off = the plan is exactly what it was before
+                             "roundtrip_proof": ("BOOLEAN", {"default": False, "tooltip":
+                                 "Off by default. Records SHA-256 hashes of every source frame and of its 1-pixel "
+                                 "border ring in the plan, and checks here that cropping the padded canvas gives the "
+                                 "source back bit-exact. LTXE Crop Back then reports in roundtrip_report whether its "
+                                 "output is still the source pixels (LOSSLESS / CHANGED). Hashing costs one pass "
+                                 "over the frames."})}}
 
     @classmethod
     def VALIDATE_INPUTS(cls, format=USE_TARGET):
@@ -232,7 +239,7 @@ class LTXEPadFrames:
 
     def run(self, images, target, custom_width, custom_height, fit, pad_mode, pad_value, placement, tile_width,
             tile_height, mask=None, vae=None, format=USE_TARGET, pixel_aspect=1.0, source_pixel_aspect=1.0,
-            handle_frames=0, model_family=DEFAULT_FAMILY):
+            handle_frames=0, model_family=DEFAULT_FAMILY, roundtrip_proof=False):
         if images.ndim == 3:
             images = images.unsqueeze(0)
         f, h, w = images.shape[:3]
@@ -246,6 +253,12 @@ class LTXEPadFrames:
         else:
             out_mask = padding.pad_masks(mask.float(), plan.pad)
         d, sw, sh, sf, text = _outputs(plan)
+        if roundtrip_proof:
+            proof = padding.roundtrip_proof(images, plan.pad, padded)
+            d["roundtrip_proof"] = proof          # Plan.from_dict ignores unknown keys; Crop Back reads it
+            text += ("\nround trip  " + ("lossless: crop back returns the source bit-exact (proof in the plan)"
+                                          if proof["pad_self_check"]["lossless"] else
+                                          "NOT lossless: " + proof["pad_self_check"]["reason"]))
         return {"ui": {"text": [text]}, "result": (padded, out_mask, d, sw, sh, sf, text)}
 
 
@@ -255,10 +268,14 @@ class LTXECropBack:
                    + LABEL)
     CATEGORY = f"{CATEGORY}/Planning"
     FUNCTION = "run"
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("images",)
+    # idea #2 (2026-12-05): roundtrip_report appended (existing links keep slot 0)
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "roundtrip_report")
     OUTPUT_TOOLTIPS = (
         "Decoded frames cropped back to the source or delivered size and length; connect to Video Combine or Save Image.",
+        ("JSON proof: when LTXE Pad Frames had roundtrip_proof on, compares SHA-256 hashes of these frames and of "
+         "their 1-pixel border ring with the source (verdict LOSSLESS / CHANGED / NOT COMPARABLE, bit_exact, "
+         "differing frames). Without a proof it says NOT CHECKED. Connect to a text preview or a pipeline gate."),
     )
 
     @classmethod
@@ -278,7 +295,10 @@ class LTXECropBack:
     def run(self, images, plan, region, raster="working (square pixels)"):
         p = Plan.from_dict(plan if isinstance(plan, dict) else json.loads(plan))
         mode = RASTER_CHOICES.get(raster, raster)
-        return (padding.crop_back(images, p.pad, region=region, raster=mode),)
+        out = padding.crop_back(images, p.pad, region=region, raster=mode)
+        proof = plan.get("roundtrip_proof") if isinstance(plan, dict) else json.loads(plan).get("roundtrip_proof")
+        rep = padding.check_roundtrip(out, proof, region, mode)
+        return (out, json.dumps(rep, indent=1))
 
 
 class LTXETiledModel:
