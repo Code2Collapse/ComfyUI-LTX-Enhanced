@@ -74,40 +74,84 @@ def _upscale_hint(y: torch.Tensor) -> float:
     return float(hi / (mid + 1e-12))
 
 
+CHUNK_PIXELS = 1 << 22                                   # ~4.2 M pixels per chunk (~50 MB of float32 RGB)
+DEPTH_SAMPLE = 400_000
+
+
+def _grid_depth(sample: torch.Tensor, lo: float, hi: float) -> str:
+    if hi > 1.0 + 1e-3 or lo < -1e-3:
+        return "float"
+    if _on_grid(sample, 255, 1e-5) > 0.995:
+        return "8"
+    if _on_grid(sample, 1023, 1e-5) > 0.995:
+        return "10"
+    return "unknown"
+
+
 def audit(images: torch.Tensor, fps: float = 0.0, metadata: dict | None = None,
-          settings: AuditSettings = AuditSettings()) -> dict:
+          settings: AuditSettings = AuditSettings(), chunk_pixels: int = CHUNK_PIXELS) -> dict:
+    """Streams the scanned frames in chunks of about `chunk_pixels` pixels (L7.138): peak extra memory is one chunk,
+    not a float copy of the whole clip (plus its luma, diffs and FFT) as before, so scan_every=1 on a long clip is
+    safe. Per-frame numbers are identical to the one-shot version; the bit-depth grid test uses a bounded,
+    evenly spread sample of the scanned values instead of a random permutation of all of them."""
     if not isinstance(images, torch.Tensor) or images.ndim != 4 or images.shape[-1] < 3:
         raise ValueError("The source audit needs an IMAGE batch [frames, height, width, 3].")
     n, h, w = int(images.shape[0]), int(images.shape[1]), int(images.shape[2])
     idx = list(range(0, n, max(1, int(settings.scan_every))))
-    s = images[idx, ..., :3].float().cpu()
-    y = _luma(s)
+    per = max(1, int(chunk_pixels) // max(1, h * w))
+    take = max(1, DEPTH_SAMPLE // len(idx))                 # depth-sample values per scanned frame
+    clip_l, white_l, crush_l, sharp_l, diffs_l, depth_parts = [], [], [], [], [], []
+    lo, hi = float("inf"), float("-inf")
+    hf, mf = torch.zeros((), dtype=torch.float64), torch.zeros((), dtype=torch.float64)
+    prev = None
+    for c0 in range(0, len(idx), per):
+        ci = idx[c0:c0 + per]
+        s = images[ci, ..., :3].float().cpu()
+        y = _luma(s)
+        lo, hi = min(lo, float(s.min())), max(hi, float(s.max()))
+        flat = s.reshape(s.shape[0], -1)
+        step = max(1, flat.shape[1] // take)
+        depth_parts.append(flat[:, ::step][:, :take].reshape(-1))
+        clip_l.append((s >= settings.clip_level).any(-1).float().mean(dim=(1, 2)) * 100.0)
+        white_l.append((y >= settings.near_white).float().mean(dim=(1, 2)) * 100.0)
+        crush_l.append((y <= settings.crush_level).float().mean(dim=(1, 2)) * 100.0)
+        seq = s if prev is None else torch.cat([prev, s], 0)
+        if seq.shape[0] > 1:
+            diffs_l.append((seq[1:] - seq[:-1]).abs().mean(dim=(1, 2, 3)))
+        prev = s[-1:].clone()
+        sharp_l.append(_laplacian_energy(y))
+        if min(h, w) >= 16:
+            f = torch.fft.rfft2(y - y.mean(dim=(-2, -1), keepdim=True)).abs().pow(2)
+            fy = torch.fft.fftfreq(h).abs()[:, None]
+            fx = torch.fft.rfftfreq(w)[None, :]
+            r = torch.maximum(fy, fx)
+            hf += f[..., r > 0.25].double().sum()
+            mf += f[..., (r > 0.0625) & (r <= 0.25)].double().sum()
+        del s, y, seq
+    clip_pct, white_pct, crush_pct = torch.cat(clip_l), torch.cat(white_l), torch.cat(crush_l)
+    sharp = torch.cat(sharp_l)
+    diffs = torch.cat(diffs_l) if diffs_l else torch.zeros(0)
     warnings: list[str] = []
-    depth = estimate_bit_depth(s)
+    depth = _grid_depth(torch.cat(depth_parts), lo, hi)
     hdr_input = depth == "float"
     if hdr_input:
         warnings.append("Values go above 1.0 (or below 0): this is already scene-linear / HDR material. Use the Native "
                         "HDR workflow; SDR -> HDR reconstruction expects display-referred SDR frames.")
-    clip_pct = (s >= settings.clip_level).any(-1).float().mean(dim=(1, 2)) * 100.0
-    white_pct = (y >= settings.near_white).float().mean(dim=(1, 2)) * 100.0
-    crush_pct = (y <= settings.crush_level).float().mean(dim=(1, 2)) * 100.0
     if float(clip_pct.mean()) >= settings.clip_warn_pct:
         warnings.append(f"{float(clip_pct.mean()):.1f}% of the pixels clip on average (peak {float(clip_pct.max()):.1f}% "
                         "in one frame): these are the highlights SDR -> HDR reconstructs.")
     if float(crush_pct.mean()) >= settings.crush_warn_pct:
         warnings.append(f"{float(crush_pct.mean()):.1f}% of the pixels are crushed to black on average: consider "
                         "shadow recovery.")
-    diffs = (s[1:] - s[:-1]).abs().mean(dim=(1, 2, 3)) if s.shape[0] > 1 else torch.zeros(0)
     dup = [idx[i + 1] for i, d in enumerate(diffs.tolist()) if d < settings.duplicate_diff]
     cuts = [idx[i + 1] for i, d in enumerate(diffs.tolist()) if d > settings.cut_diff]
     if dup and settings.scan_every == 1:
         warnings.append(f"{len(dup)} frame(s) repeat the previous one (first: {dup[:8]}): check the frame rate or a "
                         "frame-rate conversion upstream.")
-    sharp = _laplacian_energy(y)
     soft = float(sharp.mean()) < settings.soft_threshold
     if soft:
         warnings.append("The footage is very soft (little fine detail).")
-    up = _upscale_hint(y)
+    up = float(hf / (mf + 1e-12)) if min(h, w) >= 16 else float("nan")
     if up == up and up < UPSCALE_HINT_BELOW:
         warnings.append("Almost no detail above half the resolution: the source may be upscaled.")
     if depth == "8":
