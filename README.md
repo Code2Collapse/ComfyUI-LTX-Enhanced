@@ -214,6 +214,10 @@ The JSON files next to each table are the record. Run `python tools/registry.py 
 7. Test combined methods for regressions and interactions.
 8. Publish verified code, reproducible experiments and transparent results.
 
+## Fix 2026-12-10: settings read fresh
+
+- C2C settings: two quick saves of the settings file that carry the same file time are both picked up, instead of the first one sticking.
+
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
