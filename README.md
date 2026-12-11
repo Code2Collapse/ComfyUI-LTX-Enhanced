@@ -227,3 +227,7 @@ Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 The three kill switches are now also settings: *Settings > C2C > LTX-Enhanced* - load the pack, load the SDR -> HDR
 helpers (both apply at the next start) and LTXE Tiled Model tiling (applies to the next run). All default on, as
 before. `LTXE_DISABLE`, `LTXE_DISABLE_HDR` and `LTXE_DISABLE_TILING` still win when set.
+
+## Shared C2C style file synced (2026-12-12)
+
+- Nodes 2.0: the ? help button of a C2C card sits in the node header instead of over the first control (shared file matches ComfyUI-CustomNodePacks, L9.516). Saved workflows are unchanged.
