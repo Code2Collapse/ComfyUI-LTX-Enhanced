@@ -1,3 +1,4 @@
+# PORTED FROM: Code2Collapse/ComfyUI-CustomNodePacks@934c7ee _c2c_menu.py (Apache-2.0)
 """_c2c_menu.py - one menu root for every Code2Collapse pack.
 
 Every node from every Code2Collapse ComfyUI pack lives under ONE root in the
