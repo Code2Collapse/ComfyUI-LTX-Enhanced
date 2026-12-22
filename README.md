@@ -15,6 +15,42 @@ Each method is measured against the existing ones before it is recommended.
 
 ## Nodes
 
+LTX-Enhanced registers **17 nodes**. Every node's parameters, defaults and tooltips are in [NODE_REFERENCE.md](NODE_REFERENCE.md), generated from the code, so it cannot drift. This list is generated from the same registration (`tools/c2c_readme_nodes.py` in the C2C workspace).
+
+### 🐺 C2C/🎥 LTX Enhanced/HDR
+
+| Node | id | What it does |
+|---|---|---|
+| LTXE HDR 8-bit Cleanup (experimental) | [`LTXE_HDR8bitCleanup`](NODE_REFERENCE.md#ltxe_hdr8bitcleanup) | Removes 8-bit banding before HDR reconstruction: fills in the values between code steps while every pixel stays within half a code of the source, so re-quantising gives back exactly the source codes (checked on every run and shown in the report). |
+| LTXE HDR Chunk Planner (experimental) | [`LTXE_HDRChunkPlanner`](NODE_REFERENCE.md#ltxe_hdrchunkplanner) | Plans the temporal windows for SDR -> HDR: 8k+1-frame windows that overlap, a seam in the middle of each overlap, delivered ranges that cover the clip exactly once, padding of the last window (discarded later), conditioning at min(source, 30) fps while the output keeps the source rate, and token / m |
+| LTXE HDR Delivery (experimental) | [`LTXE_HDRDelivery`](NODE_REFERENCE.md#ltxe_hdrdelivery) | Writes one decoded window as scene-linear EXR frames named after the source frames (<shot>_hdr_1001.exr ...): only the frames the plan delivers (seam context and padding dropped), converted from the ACEScct decode to ACEScg without clamping (only values the file format cannot hold, which would be in |
+| LTXE HDR Highlight Analyzer (experimental) | [`LTXE_HDRHighlightAnalyzer`](NODE_REFERENCE.md#ltxe_hdrhighlightanalyzer) | Finds clipped highlights in the SDR source: a pixel is clipped only when a channel sits at the code ceiling, so a bright but unclipped area stays out of the clip mask. |
+| LTXE HDR Input Color (experimental) | [`LTXE_HDRInputColor`](NODE_REFERENCE.md#ltxe_hdrinputcolor) | Maps the source into ACEScct, the working space of the LTX-2.5 SDR-to-HDR IC-LoRA, before any resize. |
+| LTXE HDR QC (experimental) | [`LTXE_HDRQC`](NODE_REFERENCE.md#ltxe_hdrqc) | Checks a delivered shot before it goes out, from the output folder alone: every frame present once (missing windows and frames listed), readable and free of NaN / Inf, EXR header (precision, compression, ACEScg primaries, fps), exposure jumps between frames (seams), flicker, and how much of each fra |
+| LTXE HDR Seam Exposure Match (experimental) | [`LTXE_HDRSeamExposureMatch`](NODE_REFERENCE.md#ltxe_hdrseamexposurematch) | Matches this window's exposure to the window before it at the seam. |
+| LTXE HDR Shadow Recovery (experimental) | [`LTXE_HDRShadowRecovery`](NODE_REFERENCE.md#ltxe_hdrshadowrecovery) | Optional (off by default): where the SDR source is crushed to black, uses the generated shadow detail brought to the source's local exposure (measured from the just-above-black source pixels around it). |
+| LTXE HDR Source Audit (experimental) | [`LTXE_HDRSourceAudit`](NODE_REFERENCE.md#ltxe_hdrsourceaudit) | Checks an SDR clip before any model is loaded: size, frame rate, bit depth (estimated from the values), clipped highlights, near-white areas, crushed shadows, duplicate frames, likely cuts, softness, an upscale hint, and whether the input is already HDR (then use the Native HDR workflow). |
+| LTXE HDR Source-Preservation Composite (experimental) | [`LTXE_HDRPreservationComposite`](NODE_REFERENCE.md#ltxe_hdrpreservationcomposite) | Keeps the approved source outside the synth mask and takes the generated HDR inside it, in linear ACEScg. |
+| LTXE HDR Synth Mask (experimental) | [`LTXE_HDRSynthMask`](NODE_REFERENCE.md#ltxe_hdrsynthmask) | Decides where the generated HDR is used in the final image: the clip mask, optionally the near-white map, grown, feathered and smoothed over time, plus your own mask. |
+| LTXE HDR Take Segment (experimental) | [`LTXE_HDRTakeSegment`](NODE_REFERENCE.md#ltxe_hdrtakesegment) | Cuts one planned window out of the source frames, padded to its 8k+1 length with copies of the last frame, and says which of its frames are delivered (the rest is seam context or padding). |
+
+### 🐺 C2C/🎥 LTX Enhanced/Planning
+
+| Node | id | What it does |
+|---|---|---|
+| LTXE Crop Back (experimental) | [`LTXE_CropBack`](NODE_REFERENCE.md#ltxe_cropback) | Removes the padding an LTXE plan added: the extra frames at the end and the border, so the frames come back at the source size (or the delivered frame). |
+| LTXE Pad Frames (experimental) | [`LTXE_PadFrames`](NODE_REFERENCE.md#ltxe_padframes) | Pads source frames (and an optional mask) into the aligned LTX canvas without stretching or cropping, and returns the plan that LTXE Crop Back uses to restore the exact source size and length. |
+| LTXE Resolution Plan (experimental) | [`LTXE_ResolutionPlan`](NODE_REFERENCE.md#ltxe_resolutionplan) | Plans an LTX canvas for a size and length: aligned width, height and 8k+1 frame count, the padding to remove afterwards, the tile grid and token counts. |
+
+### 🐺 C2C/🎥 LTX Enhanced/Sampling
+
+| Node | id | What it does |
+|---|---|---|
+| LTXE Sigma Check (experimental) | [`LTXE_SigmaCheck`](NODE_REFERENCE.md#ltxe_sigmacheck) | Passes a sigma schedule through and stops the run with a plain-English message when it is NaN, rising, flat or saturated, the failures ComfyUI's LTX schedulers show on large latents. |
+| LTXE Tiled Model (experimental) | [`LTXE_TiledModel`](NODE_REFERENCE.md#ltxe_tiledmodel) | Makes every model call run tile by tile and blends the tiles' predictions with trapezoid weights, while your sampler, noise and schedule stay as they are. |
+
+## Node details
+
 The planning and tiling nodes are under **🐺 C2C / 🎥 LTX Enhanced** in the Add Node menu.
 
 | Node | What it does | Label |
