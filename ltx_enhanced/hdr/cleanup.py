@@ -17,6 +17,12 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.nn.functional as F
 
+try:
+    from .._interrupt_check import check as _ic_check
+except ImportError:  # pragma: no cover - the helper ships with the pack
+    def _ic_check() -> None:
+        return None
+
 CODE = 1.0 / 255.0
 
 
@@ -50,6 +56,7 @@ def _clean_chunk(x: torch.Tensor, s: CleanupSettings) -> torch.Tensor:
         w = ((0.15 - luma) / 0.15).clamp(0.0, 1.0) * min(1.0, float(s.shadow_sensitivity))
     y = t
     for _ in range(max(1, int(s.iterations))):
+        _ic_check()
         sm = _box(y, s.radius)
         if w is not None:
             sm = sm * (1 - w) + _box(y, 2 * s.radius) * w
@@ -82,6 +89,7 @@ def cleanup(images: torch.Tensor, bit_depth: str, s: CleanupSettings, chunk: int
     rgb = images[..., :3]
     out = torch.empty_like(rgb, dtype=torch.float32)
     for i in range(0, rgb.shape[0], chunk):
+        _ic_check()
         out[i:i + chunk] = _clean_chunk(rgb[i:i + chunk], s)
     codes_in = (rgb.float() * 255.0).round()
     codes_out = (out * 255.0).round()

@@ -25,6 +25,12 @@ import numpy as np
 
 from . import exr_writer
 
+try:
+    from .._interrupt_check import check as _ic_check
+except ImportError:  # pragma: no cover - the helper ships with the pack
+    def _ic_check() -> None:
+        return None
+
 AP1 = exr_writer.AP1_CHROMATICITIES
 _W = np.array((0.2722287, 0.6740818, 0.0536895), dtype=np.float32)
 
@@ -128,6 +134,7 @@ def run_qc(folder: str, shot: str, s: QCSettings):
     pick = set(sample[:: max(1, len(sample) // max(1, s.contact_frames))][: s.contact_frames]) if sample else set()
     bad = []
     for n in sample:
+        _ic_check()
         path = os.path.join(hdr_dir, found[n][0])
         try:
             px = exr_writer.read_exr(path)

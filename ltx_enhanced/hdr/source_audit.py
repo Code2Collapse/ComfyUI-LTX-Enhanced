@@ -12,6 +12,12 @@ from dataclasses import asdict, dataclass
 
 import torch
 
+try:
+    from .._interrupt_check import check as _ic_check
+except ImportError:  # pragma: no cover - the helper ships with the pack
+    def _ic_check() -> None:
+        return None
+
 LUMA = torch.tensor([0.2126, 0.7152, 0.0722])           # Rec.709 luma weights (display-referred SDR)
 
 
@@ -105,6 +111,7 @@ def audit(images: torch.Tensor, fps: float = 0.0, metadata: dict | None = None,
     hf, mf = torch.zeros((), dtype=torch.float64), torch.zeros((), dtype=torch.float64)
     prev = None
     for c0 in range(0, len(idx), per):
+        _ic_check()
         ci = idx[c0:c0 + per]
         s = images[ci, ..., :3].float().cpu()
         y = _luma(s)

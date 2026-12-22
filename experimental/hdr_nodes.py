@@ -15,6 +15,12 @@ import torch
 
 from ..ltx_enhanced.hdr import chunk_plan, cleanup, colorspace, exr_writer, masks, qc, seams, shadows, source_audit
 
+try:
+    from ..ltx_enhanced._interrupt_check import check as _ic_check
+except ImportError:  # pragma: no cover - the helper ships with the pack
+    def _ic_check() -> None:
+        return None
+
 CATEGORY = "LTX Enhanced/HDR"
 PLAN_TYPE = "LTXE_HDR_PLAN"
 LABEL = ("Experimental: implemented and tested on CPU; the HDR model run itself is the official LTX-2.5 graph and "
@@ -280,6 +286,7 @@ class LTXEHDRDelivery:
         clamped = 0
         arr = out.detach().cpu().float().numpy()
         for i in range(d.keep_count):
+            _ic_check()
             path = exr_writer.frame_path(folder, shot, "hdr", d.first_number + i, digits)
             clamped += exr_writer.write_exr(path, arr[i], precision=precision, compression=compression,
                                  output_space=output_space, fps=fps,
