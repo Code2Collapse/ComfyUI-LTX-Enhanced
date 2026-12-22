@@ -12,6 +12,10 @@ dependencies = []  # torch and numpy come with ComfyUI
 Repository = "https://github.com/Code2Collapse/ComfyUI-LTX-Enhanced"
 Issues = "https://github.com/Code2Collapse/ComfyUI-LTX-Enhanced/issues"
 
+[tool.comfy]
+PublisherId = "code2collapse"
+DisplayName = "LTX Enhanced"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"
