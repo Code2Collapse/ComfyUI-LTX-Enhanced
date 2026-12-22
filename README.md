@@ -217,6 +217,7 @@ The JSON files next to each table are the record. Run `python tools/registry.py 
 ## Fix 2026-12-10: settings read fresh
 
 - C2C settings: two quick saves of the settings file that carry the same file time are both picked up, instead of the first one sticking.
+- 2026-12-22: Stop now halts the SDR -> HDR helpers between frames or chunks (Delivery, QC, Cleanup, Source Audit) instead of after the whole clip; outputs are unchanged (L9.525).
 
 ## Licence
 
